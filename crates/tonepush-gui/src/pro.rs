@@ -43,6 +43,10 @@ const LIBRARIES: [Library; 4] = [
     Library::Drives,
 ];
 
+/// The Parametric NAM libraries. Only firmware that has them lists them, so
+/// each is found on the pedal rather than assumed, see [`optional_libraries`].
+const PARAMETRIC_LIBRARIES: [Library; 2] = [Library::ParametricAmps, Library::ParametricDrives];
+
 type PresetSlotWrite = (usize, Option<(String, Vec<u8>)>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -51,6 +55,8 @@ enum Library {
     Irs,
     Amps,
     Drives,
+    ParametricAmps,
+    ParametricDrives,
 }
 
 impl Library {
@@ -60,6 +66,8 @@ impl Library {
             Self::Irs => "root\\ir_list",
             Self::Amps => "root\\nam_amp",
             Self::Drives => "root\\nam_drive",
+            Self::ParametricAmps => "root\\pnam_list",
+            Self::ParametricDrives => "root\\pnam_drive",
         }
     }
 
@@ -69,6 +77,8 @@ impl Library {
             Self::Irs => "Impulse responses",
             Self::Amps => "NAM amps",
             Self::Drives => "NAM drives",
+            Self::ParametricAmps => "Parametric amps",
+            Self::ParametricDrives => "Parametric drives",
         }
     }
 
@@ -77,7 +87,24 @@ impl Library {
             Self::Presets => "vxpreset",
             Self::Irs => "wav",
             Self::Amps | Self::Drives => "nam",
+            Self::ParametricAmps | Self::ParametricDrives => "pnam",
         }
+    }
+
+    /// The file types an import dialog offers. A Parametric NAM library also
+    /// takes a plain `.nam`, which the pedal refuses with its reason.
+    fn import_extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Presets => &["vxpreset"],
+            Self::Irs => &["wav"],
+            Self::Amps | Self::Drives => &["nam"],
+            Self::ParametricAmps | Self::ParametricDrives => &["pnam", "nam"],
+        }
+    }
+
+    /// Whether this library holds Parametric NAM models.
+    fn is_parametric(self) -> bool {
+        matches!(self, Self::ParametricAmps | Self::ParametricDrives)
     }
 }
 
@@ -214,6 +241,12 @@ enum Evt {
     NodeValue {
         path: String,
         value: Value,
+    },
+    /// A block's nodes as the pedal now browses them, after a write that can
+    /// change which of its controls it shows (its type, or its model).
+    GroupNodes {
+        group: String,
+        nodes: Vec<(NodePath, NodeDescription)>,
     },
     /// A chain was written: what the pedal read back, or nothing when the
     /// write failed.
@@ -448,7 +481,11 @@ impl Panel {
             taps: Vec::new(),
             names: BTreeMap::new(),
             library_searches: BTreeMap::new(),
-            target_slots: LIBRARIES.into_iter().map(|library| (library, 1)).collect(),
+            target_slots: LIBRARIES
+                .into_iter()
+                .chain(PARAMETRIC_LIBRARIES)
+                .map(|library| (library, 1))
+                .collect(),
             slot_renaming: None,
             save_name: String::new(),
             show_favorites_only: false,
@@ -561,6 +598,7 @@ impl Panel {
                     self.install_snapshot(snapshot, baseline);
                 }
                 Ok(Evt::NodeValue { path, value }) => self.set_value(&path, value),
+                Ok(Evt::GroupNodes { group, nodes }) => self.install_group(&group, nodes),
                 Ok(Evt::Routed(value)) => {
                     self.routing = false;
                     if let Some(value) = value {
@@ -749,6 +787,24 @@ impl Panel {
         if routed {
             self.settle_route(was);
         }
+    }
+
+    /// A block's nodes as the pedal now has them: the controls it shows
+    /// change with its type or model. Values the drafts already hold are
+    /// kept, as an edit sent after this browse may not be on the pedal yet.
+    fn install_group(&mut self, group: &str, nodes: Vec<(NodePath, NodeDescription)>) {
+        for (path, description) in &nodes {
+            if let Some(value) = &description.value {
+                self.drafts
+                    .entry(path.to_string())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        if let Some(snapshot) = &mut self.snapshot {
+            let app = std::mem::take(&mut snapshot.app);
+            snapshot.app = replace_group(app, group, nodes);
+        }
+        self.recompute_dirty();
     }
 
     /// The chain changed: select the block an edit put in, and when the
@@ -1337,11 +1393,13 @@ impl Panel {
         let library = state.library;
         let label = if library == Library::Irs {
             "WAV impulse response"
+        } else if library.is_parametric() {
+            "Parametric NAM model"
         } else {
             "NAM model"
         };
         let Some(file) = rfd::FileDialog::new()
-            .add_filter(label, &[library.extension()])
+            .add_filter(label, library.import_extensions())
             .pick_file()
         else {
             return;
@@ -1511,6 +1569,12 @@ fn ir_import_targets(channels: usize, start: usize, count: usize) -> Result<Vec<
 }
 
 fn node_label(path: &NodePath, description: &NodeDescription) -> String {
+    // A Parametric NAM control is called by the pedal's own name for it.
+    if description.kind == Some(NodeKind::Pfloat) {
+        if let Some(name) = description.style_field("vname") {
+            return name.to_owned();
+        }
+    }
     description.desc.clone().unwrap_or_else(|| {
         path.as_str()
             .rsplit('\\')
@@ -1518,6 +1582,113 @@ fn node_label(path: &NodePath, description: &NodeDescription) -> String {
             .unwrap_or(path.as_str())
             .to_owned()
     })
+}
+
+/// The range a Parametric NAM control reads in on the pedal: its style's
+/// `vmin` to `vmax`. The wire value is the raw number between the node's
+/// `min` and `max`, and the pedal shows that range linearly. Linear is
+/// assumed, not verified: the style's `shape` is ignored. Every `vtype` seen
+/// so far is `continuous`, and any other is shown the same way until one is
+/// seen.
+fn display_range(description: &NodeDescription) -> Option<(f64, f64)> {
+    if description.kind != Some(NodeKind::Pfloat) {
+        return None;
+    }
+    let low = description.style_field("vmin")?.parse::<f64>().ok()?;
+    let high = description.style_field("vmax")?.parse::<f64>().ok()?;
+    (high > low).then_some((low, high))
+}
+
+/// A raw wire number as the pedal shows it, across the display range.
+fn display_number(description: &NodeDescription, raw: f64) -> f64 {
+    let Some((low, high)) = display_range(description) else {
+        return raw;
+    };
+    let (min, max) = (
+        description.min.unwrap_or(0.0),
+        description.max.unwrap_or(1.0),
+    );
+    if max <= min {
+        return low;
+    }
+    low + (raw - min) / (max - min) * (high - low)
+}
+
+/// A number shown across the display range, as the raw wire number it is
+/// written as.
+fn raw_number(description: &NodeDescription, shown: f64) -> f64 {
+    let Some((low, high)) = display_range(description) else {
+        return shown;
+    };
+    let (min, max) = (
+        description.min.unwrap_or(0.0),
+        description.max.unwrap_or(1.0),
+    );
+    min + (shown - low) / (high - low) * (max - min)
+}
+
+/// The description a Parametric NAM control is drawn and typed with: the
+/// pedal's display range, and a step of a hundredth of it, so the shared knob
+/// reads and snaps in the pedal's units. Any other node is returned as it is.
+fn display_description(description: &NodeDescription) -> NodeDescription {
+    let Some((low, high)) = display_range(description) else {
+        return description.clone();
+    };
+    NodeDescription {
+        min: Some(low),
+        max: Some(high),
+        step: Some((high - low) / 100.0),
+        default: description
+            .default
+            .as_ref()
+            .and_then(Value::as_f64)
+            .and_then(|raw| json_number(display_number(description, raw))),
+        ..description.clone()
+    }
+}
+
+/// The wire value a number shown on a node is written as.
+fn wire_value(description: &NodeDescription, shown: f64) -> Option<Value> {
+    json_number(raw_number(description, shown))
+}
+
+/// Whether the pedal hides a node. Only the amp's and the drive's nodes follow
+/// their style's `visible` so far; the other blocks show what they showed.
+fn hidden_by_style(path: &str, description: &NodeDescription) -> bool {
+    matches!(app_group(path).as_deref(), Some("amp" | "drive"))
+        && description.style_field("visible") == Some("false")
+}
+
+/// The block a write can restyle: a selector (an enum or a plist) of an amp
+/// or a drive, whose choice, such as its type or model, decides which
+/// controls the pedal shows. The pedal rewrites their styles then.
+fn restyled_group(path: &str, kind: Option<&NodeKind>) -> Option<String> {
+    let group = app_group(path)?;
+    (matches!(group.as_str(), "amp" | "drive")
+        && matches!(kind, Some(NodeKind::Enum | NodeKind::PropertyList)))
+    .then_some(group)
+}
+
+/// The app nodes with one block's nodes replaced by `nodes`, which take the
+/// place its first node had (or the end, when it had none).
+fn replace_group(
+    app: Vec<(NodePath, NodeDescription)>,
+    group: &str,
+    nodes: Vec<(NodePath, NodeDescription)>,
+) -> Vec<(NodePath, NodeDescription)> {
+    let mut fresh = Some(nodes);
+    let mut replaced = Vec::with_capacity(app.len());
+    for (path, description) in app {
+        if app_group(path.as_str()).as_deref() == Some(group) {
+            if let Some(nodes) = fresh.take() {
+                replaced.extend(nodes);
+            }
+            continue;
+        }
+        replaced.push((path, description));
+    }
+    replaced.extend(fresh.unwrap_or_default());
+    replaced
 }
 
 fn preset_name(snapshot: &Snapshot, index: usize) -> Option<String> {
@@ -1611,6 +1782,7 @@ fn editable_node(path: &str, description: &NodeDescription, value: &Value) -> bo
             description.kind,
             Some(
                 NodeKind::Float
+                    | NodeKind::Pfloat
                     | NodeKind::Enum
                     | NodeKind::PropertyList
                     | NodeKind::Array
@@ -1651,6 +1823,7 @@ fn block_selector(snapshot: &Snapshot, group: &str) -> Option<(NodePath, NodeDes
         .iter()
         .find(|(path, description)| {
             app_group(path.as_str()).as_deref() == Some(group)
+                && !hidden_by_style(path.as_str(), description)
                 && (matches!(description.kind, Some(NodeKind::PropertyList))
                     && description.reference.is_some()
                     || matches!(description.kind, Some(NodeKind::Enum))
@@ -2250,6 +2423,7 @@ impl Worker {
                     path: path.to_string(),
                     value: value.clone(),
                 });
+                let restyle = restyled_group(path.as_str(), description.kind.as_ref());
                 if !persistent && !voidx_client::values_equivalent(&before, &value) {
                     self.record_edit(NodeEdit {
                         path,
@@ -2258,7 +2432,10 @@ impl Worker {
                         after: value,
                     });
                 }
-                Ok(())
+                match restyle {
+                    Some(group) => self.restyle_group(&group),
+                    None => Ok(()),
+                }
             }
             Cmd::SetRouter {
                 description,
@@ -2748,8 +2925,10 @@ impl Worker {
     fn capture_backup(&mut self, path: &Path, captured: u64) -> WorkResult<()> {
         let identity = self.device()?.identity().clone();
         let reuse = latest_verified_backup(&identity).map(|(_, bundle)| bundle);
+        let optional = optional_libraries(self.device()?)?;
         let lists = LIBRARIES
             .into_iter()
+            .chain(optional)
             .map(|library| self.list(library))
             .collect::<WorkResult<Vec<_>>>()?;
         let chunks_by_path = lists
@@ -2825,6 +3004,23 @@ impl Worker {
     fn refresh(&mut self, baseline: bool) -> WorkResult<()> {
         let snapshot = snapshot(self.device()?)?;
         self.send(Evt::Snapshot { snapshot, baseline });
+        Ok(())
+    }
+
+    /// Browse one amp or drive again, after a write that can change which of
+    /// its controls the pedal shows, and send its nodes as they now are.
+    fn restyle_group(&mut self, group: &str) -> WorkResult<()> {
+        let tree = self.device()?.browse(NodePath::new("root\\app")?)?;
+        let nodes: Vec<(NodePath, NodeDescription)> = tree
+            .nodes()
+            .iter()
+            .filter(|(path, _)| app_group(path.as_str()).as_deref() == Some(group))
+            .cloned()
+            .collect();
+        self.send(Evt::GroupNodes {
+            group: group.to_owned(),
+            nodes,
+        });
         Ok(())
     }
 
@@ -2933,12 +3129,24 @@ impl Worker {
                 value: now,
             });
         }
+        let mut restyled: Vec<String> = Vec::new();
+        for edit in &transaction {
+            if let Some(group) = restyled_group(edit.path.as_str(), edit.description.kind.as_ref())
+            {
+                if !restyled.contains(&group) {
+                    restyled.push(group);
+                }
+            }
+        }
         if undo {
             self.future.push(transaction);
         } else {
             self.history.push(transaction);
         }
         self.report_history();
+        for group in &restyled {
+            self.restyle_group(group)?;
+        }
         self.send(Evt::Success(if undo {
             "Undone".into()
         } else {
@@ -3001,7 +3209,13 @@ impl Worker {
             };
             if !matches!(
                 description.kind,
-                Some(NodeKind::Float | NodeKind::Enum | NodeKind::PropertyList | NodeKind::Array)
+                Some(
+                    NodeKind::Float
+                        | NodeKind::Pfloat
+                        | NodeKind::Enum
+                        | NodeKind::PropertyList
+                        | NodeKind::Array
+                )
             ) {
                 continue;
             }
@@ -3443,6 +3657,27 @@ fn backup_candidates() -> Option<Vec<PathBuf>> {
     Some(candidates)
 }
 
+/// The Parametric NAM libraries this pedal lists under `root`. Firmware before
+/// 2.4 lists none, and browsing one of them would fail, so the root is asked
+/// first.
+fn optional_libraries(device: &mut Device<SerialLink>) -> voidx_client::Result<Vec<Library>> {
+    let root = device.browse(NodePath::new("root")?)?;
+    Ok(parametric_in(root.nodes()))
+}
+
+/// The Parametric NAM libraries among the nodes a browse of `root` returned,
+/// in the order TonePush shows them.
+fn parametric_in(nodes: &[(NodePath, NodeDescription)]) -> Vec<Library> {
+    PARAMETRIC_LIBRARIES
+        .into_iter()
+        .filter(|library| {
+            nodes.iter().any(|(path, node)| {
+                path.as_str() == library.path() && matches!(node.kind, Some(NodeKind::List))
+            })
+        })
+        .collect()
+}
+
 fn snapshot(device: &mut Device<SerialLink>) -> voidx_client::Result<Snapshot> {
     let identity = device.identity().clone();
     let transport = device.transport().to_owned();
@@ -3454,7 +3689,7 @@ fn snapshot(device: &mut Device<SerialLink>) -> voidx_client::Result<Snapshot> {
         .map(str::to_owned);
     let settings = device.browse(NodePath::new("root\\settings")?)?;
     let mut libraries = Vec::with_capacity(LIBRARIES.len());
-    for library in LIBRARIES {
+    for library in LIBRARIES.into_iter().chain(optional_libraries(device)?) {
         libraries.push(LibraryState {
             library,
             info: device.list_info(NodePath::new(library.path())?)?,
@@ -3527,6 +3762,9 @@ fn import_blob(library: Library, source: &[u8], capacity: usize) -> WorkResult<V
             Ok(blobs.into_iter().next().expect("one checked channel"))
         }
         Library::Amps | Library::Drives => Ok(voidx_client::nam::encode(source, capacity)?),
+        Library::ParametricAmps | Library::ParametricDrives => {
+            Ok(voidx_client::nam::encode_parametric(source, capacity)?)
+        }
     }
 }
 
@@ -3539,6 +3777,9 @@ fn export_blob(library: Library, blob: &[u8], capacity: usize) -> WorkResult<Vec
         )?
         .encode()?),
         Library::Amps | Library::Drives => Ok(voidx_client::nam::decode(blob, capacity)?),
+        Library::ParametricAmps | Library::ParametricDrives => {
+            Ok(voidx_client::nam::decode_parametric(blob, capacity)?)
+        }
     }
 }
 
@@ -4698,6 +4939,8 @@ pub(crate) mod demo {
                 amps: 14,
                 drives: 9,
                 irs: 11,
+                parametric_amps: None,
+                parametric_drives: None,
             };
             self.tab = Tab::Firmware;
             self.rollback_time = Some(UNIX_EPOCH + Duration::from_secs(half_past_two));
@@ -4917,6 +5160,75 @@ root\\app\\ir\\on_off:{\"value\":\"OFF\"}\r\n";
             &float,
             &Value::from(0.0)
         ));
+    }
+
+    fn list_node(path: &str) -> (NodePath, NodeDescription) {
+        (
+            NodePath::new(path).expect("a valid node path"),
+            serde_json::from_value(serde_json::json!({ "type": "list", "desc": "Library" }))
+                .expect("a valid node description"),
+        )
+    }
+
+    #[test]
+    fn parametric_libraries_are_found_only_where_the_pedal_lists_them() {
+        let property_list = (
+            NodePath::new("root\\pnam_drive").expect("a valid node path"),
+            serde_json::from_value(serde_json::json!({ "type": "plist", "desc": "Not a list" }))
+                .expect("a valid node description"),
+        );
+        assert!(
+            parametric_in(&[]).is_empty(),
+            "firmware before 2.4 lists none"
+        );
+        assert_eq!(
+            parametric_in(&[list_node("root\\pnam_list")]),
+            vec![Library::ParametricAmps]
+        );
+        assert_eq!(
+            parametric_in(&[list_node("root\\pnam_drive"), list_node("root\\pnam_list")]),
+            vec![Library::ParametricAmps, Library::ParametricDrives]
+        );
+        assert!(
+            parametric_in(&[property_list]).is_empty(),
+            "a property list at the same path is not a library"
+        );
+    }
+
+    #[test]
+    fn parametric_libraries_have_their_own_folders_titles_and_files() {
+        assert_eq!(LIBRARIES.len(), 4, "the fixed libraries are unchanged");
+        assert_eq!(Library::ParametricAmps.path(), "root\\pnam_list");
+        assert_eq!(Library::ParametricDrives.path(), "root\\pnam_drive");
+        assert_eq!(Library::ParametricAmps.title(), "Parametric amps");
+        assert_eq!(Library::ParametricDrives.extension(), "pnam");
+        assert_eq!(
+            Library::ParametricAmps.import_extensions(),
+            &["pnam", "nam"]
+        );
+        assert_eq!(Library::Amps.import_extensions(), &["nam"]);
+        assert!(Library::ParametricDrives.is_parametric());
+        assert!(!Library::Drives.is_parametric());
+    }
+
+    /// A parametric model is imported and exported by its own library only;
+    /// the plain libraries refuse it, and it refuses a plain model.
+    #[test]
+    fn a_parametric_model_is_imported_and_exported_by_its_own_library_only() {
+        const PARAMETRIC: &[u8] = br#"{"version":"1.0.0","architecture":"HyperA2","config":{"hypernet":{"mode":"low_rank"},"params":[{"name":"gain"}]},"weights":[0.5,-0.5],"sample_rate":48000}"#;
+        const PLAIN: &[u8] =
+            br#"{"version":"0.5.4","architecture":"WaveNet","config":{"layers":[]},"weights":[1,2,3]}"#;
+        let capacity = 2_097_152;
+        let Ok(blob) = import_blob(Library::ParametricAmps, PARAMETRIC, capacity) else {
+            panic!("a parametric model imports");
+        };
+        let Ok(exported) = export_blob(Library::ParametricAmps, &blob, capacity) else {
+            panic!("and exports");
+        };
+        assert_eq!(exported, PARAMETRIC);
+        assert!(import_blob(Library::ParametricAmps, PLAIN, capacity).is_err());
+        assert!(import_blob(Library::Amps, PARAMETRIC, capacity).is_err());
+        assert!(import_blob(Library::Amps, PLAIN, capacity).is_ok());
     }
 
     #[test]

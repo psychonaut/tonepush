@@ -97,6 +97,8 @@ fn library_noun(library: Library) -> &'static str {
     match library {
         Library::Amps => "NAM amp",
         Library::Drives => "NAM drive",
+        Library::ParametricAmps => "Parametric amp",
+        Library::ParametricDrives => "Parametric drive",
         Library::Irs => "Impulse response",
         Library::Presets => "Preset",
     }
@@ -154,7 +156,7 @@ impl Panel {
             } else {
                 app_group(path.as_str()).as_deref() == Some(group)
             };
-            if !in_group {
+            if !in_group || hidden_by_style(path.as_str(), description) {
                 continue;
             }
             let value = if live {
@@ -211,7 +213,7 @@ impl Panel {
                 }
             }
             face.controls.push(match description.kind {
-                Some(NodeKind::Float) => Control::Knob {
+                Some(NodeKind::Float | NodeKind::Pfloat) => Control::Knob {
                     path: path.clone(),
                     description: description.clone(),
                     current,
@@ -824,10 +826,14 @@ impl Panel {
                 description,
                 current,
             } => {
-                let min = description.min.unwrap_or(0.0) as f32;
-                let max = description.max.unwrap_or(100.0) as f32;
-                let mut number = current.as_f64().unwrap_or_default() as f32;
-                let default = description.default.as_ref().and_then(Value::as_f64);
+                // The knob works in the units the pedal shows; the node is
+                // written as its raw number, so `shown` converts at this edge.
+                let shown = display_description(description);
+                let min = shown.min.unwrap_or(0.0) as f32;
+                let max = shown.max.unwrap_or(100.0) as f32;
+                let mut number =
+                    display_number(description, current.as_f64().unwrap_or_default()) as f32;
+                let default = shown.default.as_ref().and_then(Value::as_f64);
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt(("pro-knob", path.as_str()))
@@ -847,11 +853,11 @@ impl Panel {
                 let changed = if hit.double_clicked() {
                     default
                 } else if hit.changed() {
-                    Some(stepped(description, f64::from(number)))
+                    Some(stepped(&shown, f64::from(number)))
                 } else {
                     None
                 };
-                if let Some(value) = changed.and_then(json_number) {
+                if let Some(value) = changed.and_then(|typed| wire_value(description, typed)) {
                     asked = Some(Asked {
                         path: path.clone(),
                         description: description.clone(),
@@ -888,9 +894,9 @@ impl Panel {
                         }
                         if field.lost_focus() {
                             if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                                if let Some(value) = typed_number(&text, description)
-                                    .map(|number| stepped(description, number))
-                                    .and_then(json_number)
+                                if let Some(value) = typed_number(&text, &shown)
+                                    .map(|number| stepped(&shown, number))
+                                    .and_then(|typed| wire_value(description, typed))
                                 {
                                     asked = Some(Asked {
                                         path: path.clone(),
@@ -906,10 +912,11 @@ impl Panel {
                         }
                     }
                     None => {
-                        let shown = format_node_value(description, &Value::from(f64::from(number)));
+                        let reading_text =
+                            format_node_value(&shown, &Value::from(f64::from(number)));
                         centred(
                             ui,
-                            shown.clone(),
+                            reading_text.clone(),
                             theme::medium(theme::BODY),
                             theme::text(),
                             reading.center(),
@@ -923,7 +930,7 @@ impl Panel {
                             )
                             .on_hover_text("Click to type a value");
                         if response.clicked() {
-                            self.typing = Some((path.to_string(), shown));
+                            self.typing = Some((path.to_string(), reading_text));
                         }
                     }
                 }
@@ -1289,6 +1296,8 @@ fn library_counts(snapshot: &Snapshot) -> Vec<(&'static str, String)> {
                 Library::Presets => "Presets",
                 Library::Amps => "NAM amps",
                 Library::Drives => "NAM drives",
+                Library::ParametricAmps => "Parametric amps",
+                Library::ParametricDrives => "Parametric drives",
                 Library::Irs => "IRs",
             };
             let mut value = format!("{used} of {}", state.info.count);
@@ -1454,6 +1463,15 @@ fn model_cell(ui: &mut Ui, model: &ModelCell, height: f32) -> Option<Asked> {
         egui::ScrollArea::vertical()
             .max_height(360.0)
             .show(ui, |ui| {
+                if model.choices.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "The pedal holds no {}s yet",
+                            library_noun(model.library).to_lowercase()
+                        ))
+                        .color(theme::muted()),
+                    );
+                }
                 for (slot, name) in &model.choices {
                     let value = Value::String(name.clone());
                     let chosen = value == model.current;
@@ -1503,6 +1521,380 @@ mod tests {
         assert!(!panel.face_enabled(true), "settings wait for a backup");
         panel.busy = true;
         assert!(!panel.face_enabled(false));
+    }
+
+    /// A node of a block, as the pedal browses it.
+    fn app_node(path: &str, description: serde_json::Value) -> (NodePath, NodeDescription) {
+        (
+            NodePath::new(path).expect("a valid node path"),
+            serde_json::from_value(description).expect("a valid node description"),
+        )
+    }
+
+    /// A style with one field, when the pedal writes one.
+    fn with_style(mut description: serde_json::Value, style: Option<&str>) -> serde_json::Value {
+        if let Some(style) = style {
+            description["style"] = style.into();
+        }
+        description
+    }
+
+    /// A drive as a 2.5 pedal describes it: in its Parametric NAM state, or
+    /// in its NAM state. The pedal's styles hide what the state does not use.
+    fn drive_nodes(parametric: bool) -> Vec<(NodePath, NodeDescription)> {
+        let hide = |hidden: bool| hidden.then_some("visible:false;");
+        let kind = if parametric { "Parametric NAM" } else { "NAM" };
+        let mut app = vec![
+            app_node(
+                "root\\app\\drive",
+                serde_json::json!({
+                    "type": "item", "desc": "Drive", "value": "",
+                    "style": "cat:Drive;color:#FF6600;img:drive;mode:mini;",
+                }),
+            ),
+            app_node(
+                "root\\app\\drive\\type",
+                serde_json::json!({
+                    "type": "enum", "desc": "Type",
+                    "value": kind,
+                    "options": ["NAM", "Parametric NAM"],
+                }),
+            ),
+            app_node(
+                "root\\app\\drive\\model",
+                with_style(
+                    serde_json::json!({
+                        "type": "plist", "desc": "Model", "value": "CR - MT Zone",
+                        "ref": "root\\nam_drive",
+                    }),
+                    hide(parametric),
+                ),
+            ),
+            app_node(
+                "root\\app\\drive\\pmodel",
+                with_style(
+                    serde_json::json!({
+                        "type": "plist", "desc": "Model",
+                        "value": "Analogman King Of Tone v4 HiGain OD",
+                        "ref": "root\\pnam_drive",
+                    }),
+                    Some(if parametric {
+                        "visible:true;"
+                    } else {
+                        "visible:false;"
+                    }),
+                ),
+            ),
+            app_node(
+                "root\\app\\drive\\on_off",
+                serde_json::json!({ "type": "enum", "desc": "Enable", "value": "ON", "options": ["ON", "OFF"] }),
+            ),
+        ];
+        for (index, name) in ["Drive", "Tone", "Volume"].into_iter().enumerate() {
+            let number = index + 1;
+            let style = if parametric {
+                format!("vdef:5.000000;visible:true;vmax:10.000000;vmin:0.000000;vname:{name};vtype:continuous;")
+            } else {
+                format!("vdef:0.500000;visible:false;vmax:1.000000;vmin:0.000000;vname:Parameter {number};vtype:continuous;")
+            };
+            app.push(app_node(
+                &format!("root\\app\\drive\\p{number}"),
+                serde_json::json!({
+                    "type": "pfloat", "desc": format!("Parameter {number}"), "value": 0.5,
+                    "min": 0.0, "max": 1.0, "style": style,
+                }),
+            ));
+        }
+        app.push(app_node(
+            "root\\app\\drive\\p4",
+            serde_json::json!({
+                "type": "pfloat", "desc": "Parameter 4", "value": 0.5, "min": 0.0, "max": 1.0,
+                "style": "vdef:0.500000;visible:false;vmax:1.000000;vmin:0.000000;vname:Parameter 4;vtype:continuous;",
+            }),
+        ));
+        for (leaf, desc) in [
+            ("gain", "Gain"),
+            ("low", "Low"),
+            ("mid", "Mid"),
+            ("treble", "Treble"),
+        ] {
+            app.push(app_node(
+                &format!("root\\app\\drive\\{leaf}"),
+                with_style(
+                    serde_json::json!({ "type": "float", "desc": desc, "value": 0.0, "min": -20.0, "max": 20.0 }),
+                    hide(parametric),
+                ),
+            ));
+        }
+        app.push(app_node(
+            "root\\app\\drive\\lvl",
+            serde_json::json!({ "type": "float", "desc": "Volume", "value": 50.0, "min": 0.0, "max": 100.0 }),
+        ));
+        app
+    }
+
+    /// A panel on the demo, with its app nodes replaced by `app`.
+    fn panel_with(app: Vec<(NodePath, NodeDescription)>) -> Panel {
+        let mut panel = Panel::new(egui::Context::default());
+        panel.show_demo();
+        if let Some(snapshot) = panel.snapshot.as_mut() {
+            snapshot.app = app;
+        }
+        panel
+    }
+
+    /// The controls a block's face shows, by path: its model cells too.
+    fn shown_in(panel: &Panel, group: &str) -> Vec<String> {
+        let snapshot = panel.snapshot.as_ref().expect("the demo has a snapshot");
+        let face = panel.face_of(snapshot, group, false);
+        let mut paths: Vec<String> = face
+            .models
+            .iter()
+            .map(|model| model.path.to_string())
+            .collect();
+        paths.extend(face.controls.iter().filter_map(|control| match control {
+            Control::Knob { path, .. }
+            | Control::Toggle { path, .. }
+            | Control::Menu { path, .. } => Some(path.to_string()),
+            Control::Reading { .. } => None,
+        }));
+        paths
+    }
+
+    /// A drive in its Parametric NAM state shows the controls the pedal shows
+    /// for it, and hides the NAM model and the unused parameters.
+    #[test]
+    fn a_parametric_drive_shows_the_controls_its_pedal_shows() {
+        let panel = panel_with(drive_nodes(true));
+        let shown = shown_in(&panel, "drive");
+        for path in [
+            "root\\app\\drive\\type",
+            "root\\app\\drive\\pmodel",
+            "root\\app\\drive\\p1",
+            "root\\app\\drive\\p2",
+            "root\\app\\drive\\p3",
+            "root\\app\\drive\\lvl",
+        ] {
+            assert!(
+                shown.iter().any(|shown| shown == path),
+                "{path} is shown: {shown:?}"
+            );
+        }
+        for path in [
+            "root\\app\\drive\\model",
+            "root\\app\\drive\\p4",
+            "root\\app\\drive\\gain",
+            "root\\app\\drive\\low",
+            "root\\app\\drive\\mid",
+            "root\\app\\drive\\treble",
+        ] {
+            assert!(
+                !shown.iter().any(|shown| shown == path),
+                "{path} is hidden: {shown:?}"
+            );
+        }
+    }
+
+    /// A drive in its NAM state shows its NAM model and tone, and hides the
+    /// Parametric model and parameters.
+    #[test]
+    fn a_nam_drive_shows_its_nam_model_and_tone_only() {
+        let panel = panel_with(drive_nodes(false));
+        let shown = shown_in(&panel, "drive");
+        for path in [
+            "root\\app\\drive\\model",
+            "root\\app\\drive\\gain",
+            "root\\app\\drive\\low",
+            "root\\app\\drive\\mid",
+            "root\\app\\drive\\treble",
+            "root\\app\\drive\\lvl",
+        ] {
+            assert!(
+                shown.iter().any(|shown| shown == path),
+                "{path} is shown: {shown:?}"
+            );
+        }
+        for path in [
+            "root\\app\\drive\\pmodel",
+            "root\\app\\drive\\p1",
+            "root\\app\\drive\\p2",
+            "root\\app\\drive\\p3",
+            "root\\app\\drive\\p4",
+        ] {
+            assert!(
+                !shown.iter().any(|shown| shown == path),
+                "{path} is hidden: {shown:?}"
+            );
+        }
+    }
+
+    /// Firmware that writes no styles shows every node it has, as it did
+    /// before the styles were read.
+    #[test]
+    fn firmware_without_styles_shows_every_node_it_has() {
+        let panel = panel_with(vec![
+            app_node(
+                "root\\app\\drive\\model",
+                serde_json::json!({ "type": "plist", "desc": "Model", "value": "Klone", "ref": "root\\nam_drive" }),
+            ),
+            app_node(
+                "root\\app\\drive\\gain",
+                serde_json::json!({ "type": "float", "desc": "Gain", "value": 4.0, "min": 0.0, "max": 10.0 }),
+            ),
+        ]);
+        let shown = shown_in(&panel, "drive");
+        assert!(shown.iter().any(|shown| shown == "root\\app\\drive\\model"));
+        assert!(shown.iter().any(|shown| shown == "root\\app\\drive\\gain"));
+    }
+
+    /// Only an amp's and a drive's styles hide controls: another block's
+    /// `visible:false` leaves its node on the face.
+    #[test]
+    fn another_block_ignores_its_style_visibility() {
+        let panel = panel_with(vec![app_node(
+            "root\\app\\delay\\time",
+            serde_json::json!({
+                "type": "float", "desc": "Time", "value": 300.0, "min": 1.0, "max": 2000.0,
+                "style": "visible:false;",
+            }),
+        )]);
+        let shown = shown_in(&panel, "delay");
+        assert!(shown.iter().any(|shown| shown == "root\\app\\delay\\time"));
+    }
+
+    /// A Parametric control reads in the pedal's range, its raw number is
+    /// what the pedal stores, and a typed reading is kept in that range.
+    #[test]
+    fn a_parametric_control_reads_and_writes_in_the_pedals_units() {
+        let (path, description) = app_node(
+            "root\\app\\drive\\p1",
+            serde_json::json!({
+                "type": "pfloat", "desc": "Parameter 1", "value": 0.5, "min": 0.0, "max": 1.0,
+                "style": "vdef:5.000000;visible:true;vmax:10.000000;vmin:0.000000;vname:Drive;vtype:continuous;",
+            }),
+        );
+        let shown = super::super::display_description(&description);
+        assert_eq!((shown.min, shown.max), (Some(0.0), Some(10.0)));
+        assert!((super::super::display_number(&description, 0.5) - 5.0).abs() < 1e-9);
+        assert!((super::super::raw_number(&description, 7.0) - 0.7).abs() < 1e-9);
+        assert_eq!(
+            super::super::format_node_value(&shown, &serde_json::Value::from(5.0)),
+            "5.0"
+        );
+        assert_eq!(typed_number("12 ms", &shown), Some(10.0));
+        assert_eq!(
+            super::super::wire_value(&description, 7.0),
+            serde_json::Number::from_f64(0.7).map(serde_json::Value::Number)
+        );
+        assert_eq!(super::super::node_label(&path, &description), "Drive");
+        // A float keeps its own range and units: nothing is converted.
+        let (_, float) = app_node(
+            "root\\app\\drive\\gain",
+            serde_json::json!({ "type": "float", "desc": "Gain", "value": 4.0, "min": 0.0, "max": 10.0 }),
+        );
+        assert_eq!(super::super::display_number(&float, 4.0), 4.0);
+        assert_eq!(super::super::raw_number(&float, 4.0), 4.0);
+    }
+
+    /// The caption names the model the pedal shows: the Parametric one in
+    /// the Parametric state, the NAM one otherwise.
+    #[test]
+    fn a_drive_caption_names_the_model_its_state_shows() {
+        let parametric = panel_with(drive_nodes(true));
+        let snapshot = parametric
+            .snapshot
+            .as_ref()
+            .expect("the demo has a snapshot");
+        assert_eq!(
+            super::super::block_model_name(snapshot, "drive").as_deref(),
+            Some("Analogman King Of Tone v4 HiGain OD")
+        );
+        let nam = panel_with(drive_nodes(false));
+        let snapshot = nam.snapshot.as_ref().expect("the demo has a snapshot");
+        assert_eq!(
+            super::super::block_model_name(snapshot, "drive").as_deref(),
+            Some("CR - MT Zone")
+        );
+    }
+
+    /// A write to a block's selector restyles it; a control's write does not.
+    #[test]
+    fn only_an_amp_or_drive_selector_restyles_its_block() {
+        assert_eq!(
+            super::super::restyled_group("root\\app\\drive\\type", Some(&NodeKind::Enum))
+                .as_deref(),
+            Some("drive")
+        );
+        assert_eq!(
+            super::super::restyled_group("root\\app\\amp\\model", Some(&NodeKind::PropertyList))
+                .as_deref(),
+            Some("amp")
+        );
+        assert_eq!(
+            super::super::restyled_group("root\\app\\drive\\gain", Some(&NodeKind::Float)),
+            None
+        );
+        assert_eq!(
+            super::super::restyled_group("root\\app\\delay\\type", Some(&NodeKind::Enum)),
+            None
+        );
+    }
+
+    /// A block's nodes are replaced where its first node was, and the other
+    /// blocks keep their place.
+    #[test]
+    fn a_restyled_block_takes_the_place_of_its_old_nodes() {
+        let node = |path: &str| app_node(path, serde_json::json!({ "type": "item", "desc": path }));
+        let app = vec![
+            node("root\\app\\preset"),
+            node("root\\app\\drive\\type"),
+            node("root\\app\\drive\\gain"),
+            node("root\\app\\amp\\type"),
+        ];
+        let fresh = vec![
+            node("root\\app\\drive\\type"),
+            node("root\\app\\drive\\pmodel"),
+        ];
+        let replaced = super::super::replace_group(app, "drive", fresh);
+        let paths: Vec<String> = replaced.iter().map(|(path, _)| path.to_string()).collect();
+        assert_eq!(
+            paths,
+            [
+                "root\\app\\preset",
+                "root\\app\\drive\\type",
+                "root\\app\\drive\\pmodel",
+                "root\\app\\amp\\type",
+            ]
+        );
+    }
+
+    /// A block's browse keeps the values the drafts hold, and adds the values
+    /// of nodes it did not have.
+    #[test]
+    fn a_restyled_block_keeps_the_drafts_it_has() {
+        let mut panel = panel_with(drive_nodes(false));
+        panel
+            .drafts
+            .insert("root\\app\\drive\\gain".to_owned(), serde_json::json!(-3.0));
+        panel.install_group("drive", drive_nodes(true));
+        assert_eq!(
+            panel.drafts.get("root\\app\\drive\\gain"),
+            Some(&serde_json::json!(-3.0))
+        );
+        assert_eq!(
+            panel.drafts.get("root\\app\\drive\\p1"),
+            Some(&serde_json::json!(0.5))
+        );
+        let snapshot = panel.snapshot.as_ref().expect("the demo has a snapshot");
+        let types = snapshot
+            .app
+            .iter()
+            .filter(|(path, _)| path.as_str() == "root\\app\\drive\\type")
+            .count();
+        assert_eq!(types, 1, "the block is replaced, not doubled");
+        assert!(shown_in(&panel, "drive")
+            .iter()
+            .any(|shown| shown == "root\\app\\drive\\pmodel"));
     }
 
     /// On 2.x a block's head says where it is in the chain and what it runs

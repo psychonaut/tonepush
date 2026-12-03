@@ -28,14 +28,27 @@ Firmware 2.4 adds Parametric NAM amps and drives and VxAmp models, each in a
 library of its own. TonePush backs them up, checks them and restores them with
 the other libraries, as exact bytes. On the command line, `parametric-amps` and
 `parametric-drives` list, export and import Parametric NAM models (`.pnam`
-files), and rename, move and clear them like the other libraries; `vxamps`
-lists, renames, moves and clears VxAmp models and saves a slot's exact bytes
-with `export-raw`, but cannot import or convert them, because no VxAmp file
-format is known yet. The window does not show these libraries yet. The
-Parametric NAM drive on the pedal used for the 2.4.4 and 2.5.3 checks exported
-byte for byte as the `.pnam` file it came from; importing one and restoring a
-model into these libraries is not hardware-verified yet, and the VxAmp library
-was empty.
+files, or a `.nam` file trained as a parametric model), and rename, move and
+clear them like the other libraries; `vxamps` lists, renames, moves and clears
+VxAmp models and saves a slot's exact bytes with `export-raw`, but cannot
+import or convert them, because no VxAmp file format is known yet.
+
+The window shows Parametric amps and Parametric drives pages next to the other
+libraries, on pedals that have them, and takes `.pnam` and `.nam` files dropped
+on an open amp or drive page. A plain NAM model and a Parametric one are kept
+apart by their content, so a file never lands in the wrong library. When an amp
+or drive block is set to Parametric NAM, its pane shows the Parametric model
+picker and the controls that model defines, named and ranged as the pedal
+names them, and hides the plain NAM controls the way the pedal does. The
+window does not show VxAmp models yet.
+
+What has been run on a pedal: a Parametric NAM drive exported byte for byte as
+the `.pnam` file it came from (2.4.4 and 2.5.3), and a Parametric amp model
+(a free HyperWaveNet `.nam`) was imported on 2.5.3 under USB audio load, read
+back in full and matched the file. Restoring a model into these libraries, the
+window pages and the Parametric controls (their live writes and the linear
+scaling of their range) have not been checked against a pedal yet, and the
+VxAmp library was empty.
 
 Firmware 2.2 stops answering over USB once the computer has used the pedal
 as a sound card (PipeWire and Windows do so on their own), unless requests
