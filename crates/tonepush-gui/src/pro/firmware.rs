@@ -56,6 +56,34 @@ pub(crate) struct BackupFacts {
     pub(crate) amps: usize,
     pub(crate) drives: usize,
     pub(crate) irs: usize,
+    /// The Parametric NAM libraries, with the models each holds, when the
+    /// backup has them. Older firmware has none.
+    pub(crate) parametric_amps: Option<usize>,
+    pub(crate) parametric_drives: Option<usize>,
+}
+
+impl BackupFacts {
+    /// The models a Parametric NAM library holds, or `None` when the backup
+    /// has no such library.
+    fn parametric(&self, library: Library) -> Option<usize> {
+        match library {
+            Library::ParametricAmps => self.parametric_amps,
+            Library::ParametricDrives => self.parametric_drives,
+            _ => None,
+        }
+    }
+
+    /// The Parametric NAM counts as the backup's sentence continues: ", 3
+    /// parametric amps", or nothing when there are none.
+    fn parametric_text(&self) -> String {
+        [
+            (self.parametric_amps, "parametric amps"),
+            (self.parametric_drives, "parametric drives"),
+        ]
+        .into_iter()
+        .filter_map(|(count, label)| count.map(|count| format!(", {count} {label}")))
+        .collect()
+    }
 }
 
 /// What the worker saw while it waited for the pedal in Update Mode.
@@ -500,6 +528,13 @@ pub(crate) fn backup_facts(path: &Path) -> WorkResult<BackupFacts> {
                 list.slots.iter().filter(|slot| slot.blob.is_some()).count()
             })
     };
+    let present = |library: Library| {
+        manifest
+            .lists
+            .iter()
+            .any(|list| list.path == library.path())
+            .then(|| count(library))
+    };
     Ok(BackupFacts {
         path: path.to_owned(),
         captured: manifest.captured_unix_seconds,
@@ -508,6 +543,8 @@ pub(crate) fn backup_facts(path: &Path) -> WorkResult<BackupFacts> {
         amps: count(Library::Amps),
         drives: count(Library::Drives),
         irs: count(Library::Irs),
+        parametric_amps: present(Library::ParametricAmps),
+        parametric_drives: present(Library::ParametricDrives),
     })
 }
 
@@ -1178,9 +1215,13 @@ impl Panel {
                                     wrapped(
                                         ui,
                                         &format!(
-                                            "Backup checked: {} presets, {} NAM amps, {} drives, {} IRs \
+                                            "Backup checked: {} presets, {} NAM amps, {} drives, {} IRs{} \
                                              and the settings",
-                                            backup.presets, backup.amps, backup.drives, backup.irs
+                                            backup.presets,
+                                            backup.amps,
+                                            backup.drives,
+                                            backup.irs,
+                                            backup.parametric_text()
                                         ),
                                         theme::ok(),
                                     );
@@ -2176,18 +2217,24 @@ fn backup_box(ui: &mut Ui, flow: &Flow, working: Option<&(String, f32)>) {
             ui.add_space(8.0);
             theme::progress(ui, fraction, 6.0, done.then_some(Mood::Ok));
             ui.add_space(10.0);
-            // The libraries in the order a backup reads them.
+            // The libraries in the order a backup reads them. The Parametric
+            // NAM libraries come last, and only when the backup holds them or
+            // the read is on them.
             let reading = working.map(|(what, _)| what.as_str()).unwrap_or_default();
-            let order = [
+            let counts = flow.backup.as_ref();
+            let mut order = vec![
                 Library::Presets,
                 Library::Irs,
                 Library::Amps,
                 Library::Drives,
             ];
+            order.extend(PARAMETRIC_LIBRARIES.into_iter().filter(|library| {
+                counts.is_some_and(|backup| backup.parametric(*library).is_some())
+                    || reading.contains(library.path())
+            }));
             let current = order
                 .iter()
                 .position(|library| reading.contains(library.path()));
-            let counts = flow.backup.as_ref();
             for (index, library) in order.iter().enumerate() {
                 let badge = if done || current.is_some_and(|current| index < current) {
                     Badge::Done
@@ -2202,6 +2249,9 @@ fn backup_box(ui: &mut Ui, flow: &Flow, working: Option<&(String, f32)>) {
                         Library::Irs => backup.irs,
                         Library::Amps => backup.amps,
                         Library::Drives => backup.drives,
+                        Library::ParametricAmps | Library::ParametricDrives => {
+                            backup.parametric(*library).unwrap_or_default()
+                        }
                     }
                     .to_string()
                 });
@@ -2474,6 +2524,21 @@ mod tests {
         assert!(sole_candidate(&[port("COM3"), port("COM4")]).is_err());
     }
 
+    /// A backup names its Parametric NAM libraries only when it holds them.
+    #[test]
+    fn a_backup_names_its_parametric_libraries_only_when_it_holds_them() {
+        let mut facts = backup();
+        assert_eq!(facts.parametric_text(), "");
+        facts.parametric_amps = Some(3);
+        facts.parametric_drives = Some(0);
+        assert_eq!(
+            facts.parametric_text(),
+            ", 3 parametric amps, 0 parametric drives"
+        );
+        assert_eq!(facts.parametric(Library::ParametricAmps), Some(3));
+        assert_eq!(facts.parametric(Library::Amps), None);
+    }
+
     fn image() -> ImageFacts {
         ImageFacts {
             file: "s_pro_2_2_6.zip".to_owned(),
@@ -2493,6 +2558,8 @@ mod tests {
             amps: 14,
             drives: 9,
             irs: 11,
+            parametric_amps: None,
+            parametric_drives: None,
         }
     }
 

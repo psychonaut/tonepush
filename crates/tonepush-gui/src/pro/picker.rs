@@ -39,7 +39,9 @@ fn block_face(snapshot: &Snapshot, group: &str) -> Face {
     let mut face = Face::default();
     let mut names = Vec::new();
     for (path, description) in &snapshot.app {
-        if app_group(path.as_str()).as_deref() != Some(group) {
+        if app_group(path.as_str()).as_deref() != Some(group)
+            || hidden_by_style(path.as_str(), description)
+        {
             continue;
         }
         let Some(value) = description.value.as_ref() else {
@@ -51,8 +53,10 @@ fn block_face(snapshot: &Snapshot, group: &str) -> Face {
         {
             continue;
         }
+        // A Parametric control's fraction of its range is the same in the
+        // raw range and the display range, so the card reads it as a float.
         match description.kind {
-            Some(NodeKind::Float) => {
+            Some(NodeKind::Float | NodeKind::Pfloat) => {
                 let (min, max) = (
                     description.min.unwrap_or(0.0),
                     description.max.unwrap_or(1.0),

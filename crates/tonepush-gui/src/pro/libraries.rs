@@ -296,10 +296,10 @@ impl Panel {
             }
             ui.label(words);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                import = theme::Button::new(if library == Library::Irs {
-                    "Import WAV files…"
-                } else {
-                    "Import .nam files…"
+                import = theme::Button::new(match library {
+                    Library::Irs => "Import WAV files…",
+                    Library::ParametricAmps | Library::ParametricDrives => "Import .pnam files…",
+                    _ => "Import .nam files…",
                 })
                 .small()
                 .icon(Icon::Upload)
@@ -320,6 +320,8 @@ impl Panel {
                         Library::Irs => "Search IRs",
                         Library::Amps => "Search NAM amps",
                         Library::Drives => "Search NAM drives",
+                        Library::ParametricAmps => "Search parametric amps",
+                        Library::ParametricDrives => "Search parametric drives",
                         Library::Presets => "Search presets",
                     },
                     200.0,
@@ -361,6 +363,8 @@ impl Panel {
             let width = ui.available_width();
             let middle = if library == Library::Irs {
                 ("Channels", "Length", 150.0, 90.0)
+            } else if library.is_parametric() {
+                ("Captured gear", "Network", 190.0, 96.0)
             } else {
                 ("Captured gear", "WaveNet", 190.0, 96.0)
             };
@@ -470,16 +474,8 @@ impl Panel {
     /// One row's cells.
     fn library_row(&self, ui: &Ui, state: &LibraryState, row: &Row, rect: Rect, columns: [f32; 5]) {
         let library = state.library;
-        let ink = theme::category_colour(match library {
-            Library::Amps => "Amp",
-            Library::Drives => "Distortion",
-            _ => "IR",
-        });
-        let icon = theme::category_icon(match library {
-            Library::Amps => "Amp",
-            Library::Drives => "Distortion",
-            _ => "IR",
-        });
+        let ink = theme::category_colour(model_category(library));
+        let icon = theme::category_icon(model_category(library));
         let line = |ui: &Ui, slot: usize, y: f32, name: &str, quiet: bool, side: Option<&str>| {
             let mut x = rect.left() + 20.0;
             let number = shell::galley(
@@ -543,6 +539,8 @@ impl Panel {
                     ui,
                     if library == Library::Irs {
                         "Empty · drop a WAV file here"
+                    } else if library.is_parametric() {
+                        "Empty · import a .pnam file here"
                     } else {
                         "Empty · import a .nam file here"
                     },
@@ -695,11 +693,7 @@ impl Panel {
                     .find(|(left, _)| *left == slot || left + 1 == slot)
             })
             .flatten();
-        let colour = theme::category_colour(match library {
-            Library::Amps => "Amp",
-            Library::Drives => "Distortion",
-            _ => "IR",
-        });
+        let colour = theme::category_colour(model_category(library));
         let title = pair.as_ref().map_or(name.clone(), |(_, base)| base.clone());
         let facts = self.facts.file(library, &name).cloned();
         let users: Vec<User> = match &pair {
@@ -751,11 +745,7 @@ impl Panel {
                         Stroke::new(1.0, theme::alpha(colour, 0.4)),
                         egui::StrokeKind::Inside,
                     );
-                    if let Some(art) = theme::category_icon(match library {
-                        Library::Amps => "Amp",
-                        Library::Drives => "Distortion",
-                        _ => "IR",
-                    }) {
+                    if let Some(art) = theme::category_icon(model_category(library)) {
                         art.paint(
                             ui,
                             Rect::from_center_size(well.center(), Vec2::splat(20.0)),
@@ -1013,6 +1003,9 @@ impl Panel {
                     let export_label = match (library, &pair) {
                         (Library::Irs, Some(_)) => "Export stereo WAV",
                         (Library::Irs, None) => "Export WAV",
+                        (Library::ParametricAmps | Library::ParametricDrives, _) => {
+                            "Export .pnam"
+                        }
                         _ => "Export .nam",
                     };
                     export = theme::Button::new(export_label)
@@ -1189,7 +1182,13 @@ impl Panel {
 /// each says about itself, and which presets play it.
 pub(crate) fn facts_of(bundle: &voidx_client::backup::VerifiedBundle) -> LibraryFacts {
     let mut facts = LibraryFacts::default();
-    for library in [Library::Amps, Library::Drives, Library::Irs] {
+    for library in [
+        Library::Amps,
+        Library::Drives,
+        Library::Irs,
+        Library::ParametricAmps,
+        Library::ParametricDrives,
+    ] {
         let Some(list) = bundle.list(library.path()) else {
             continue;
         };
@@ -1200,6 +1199,11 @@ pub(crate) fn facts_of(bundle: &voidx_client::backup::VerifiedBundle) -> Library
             if let Some(blob) = bundle.blob(library.path(), slot.index) {
                 let file = match library {
                     Library::Irs => Some(ir_facts(blob)),
+                    Library::ParametricAmps | Library::ParametricDrives => {
+                        voidx_client::nam::decode_parametric(blob, list.size)
+                            .ok()
+                            .map(|document| nam_facts(&document))
+                    }
                     _ => voidx_client::nam::decode(blob, list.size)
                         .ok()
                         .map(|document| nam_facts(&document)),
@@ -1253,18 +1257,16 @@ impl Panel {
                 .and_then(|extension| extension.to_str())
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
-            let library = match extension.as_str() {
-                "wav" => Library::Irs,
-                "nam" => match self.tab {
-                    Tab::Library(library @ (Library::Amps | Library::Drives)) => library,
-                    _ => {
-                        self.status = "Open NAM amps or NAM drives on the Pedal page, then drop \
-                                       the .nam file there"
-                            .to_owned();
-                        continue;
-                    }
-                },
-                _ => continue,
+            // Only a model's own content says whether it is Parametric NAM,
+            // whatever its extension.
+            let parametric = matches!(extension.as_str(), "nam" | "pnam")
+                && std::fs::read(&file).is_ok_and(|bytes| voidx_client::nam::is_parametric(&bytes));
+            let library = match drop_library(&extension, parametric, self.tab) {
+                Ok(library) => library,
+                Err(why) => {
+                    self.status = why;
+                    continue;
+                }
             };
             if let Some(why) = self.write_refusal() {
                 self.status = format!("Importing: {}", why.to_lowercase());
@@ -1275,6 +1277,7 @@ impl Panel {
                 .iter()
                 .find(|state| state.library == library)
             else {
+                self.status = format!("This pedal has no {} library", library.title());
                 continue;
             };
             match (0..state.info.count)
@@ -1287,11 +1290,47 @@ impl Panel {
     }
 }
 
+/// The library a dropped file goes to. A `.wav` goes to the impulse responses;
+/// a `.nam` or `.pnam` goes to the Parametric NAM libraries when its content is
+/// Parametric NAM, and otherwise to the plain NAM libraries. The open tab picks
+/// drives over amps, and a model is only taken while an amp or drive tab (plain
+/// or Parametric) is open, as before. `Err` is the status line for a file the
+/// pedal does not take or that has no tab to go to.
+fn drop_library(extension: &str, parametric: bool, tab: Tab) -> Result<Library, String> {
+    let drives = match tab {
+        Tab::Library(Library::Drives | Library::ParametricDrives) => Some(true),
+        Tab::Library(Library::Amps | Library::ParametricAmps) => Some(false),
+        _ => None,
+    };
+    match (extension, parametric, drives) {
+        ("wav", _, _) => Ok(Library::Irs),
+        ("nam" | "pnam", _, None) => Err("Open an amp or drive library on the Pedal page, then \
+                                          drop the model file there"
+            .to_owned()),
+        ("nam" | "pnam", true, Some(true)) => Ok(Library::ParametricDrives),
+        ("nam" | "pnam", true, Some(false)) => Ok(Library::ParametricAmps),
+        ("nam" | "pnam", false, Some(true)) => Ok(Library::Drives),
+        ("nam" | "pnam", false, Some(false)) => Ok(Library::Amps),
+        _ => Err("Only .wav, .nam and .pnam files can be dropped here".to_owned()),
+    }
+}
+
+/// The category a library's models are coloured and iconed as.
+fn model_category(library: Library) -> &'static str {
+    match library {
+        Library::Amps | Library::ParametricAmps => "Amp",
+        Library::Drives | Library::ParametricDrives => "Distortion",
+        Library::Irs | Library::Presets => "IR",
+    }
+}
+
 /// What a library's file is called in a sentence.
 fn library_noun_of(library: Library) -> &'static str {
     match library {
         Library::Amps => "NAM amp",
         Library::Drives => "NAM drive",
+        Library::ParametricAmps => "Parametric amp",
+        Library::ParametricDrives => "Parametric drive",
         Library::Irs => "Impulse response",
         Library::Presets => "Preset",
     }
@@ -1421,6 +1460,48 @@ mod tests {
             Some("Other R".to_owned()),
         ];
         assert_eq!(stereo_pairs(&names), vec![(1, "Oxford Room".to_owned())]);
+    }
+
+    /// A dropped model goes where its content says it belongs, and a drive tab
+    /// takes drives. An extension the pedal does not take is refused.
+    #[test]
+    fn dropped_files_go_to_the_library_their_content_and_tab_name() {
+        let drives = Tab::Library(Library::Drives);
+        let amps = Tab::Library(Library::Amps);
+        assert_eq!(drop_library("wav", false, Tab::Backups), Ok(Library::Irs));
+        assert_eq!(drop_library("nam", false, amps), Ok(Library::Amps));
+        assert_eq!(drop_library("nam", false, drives), Ok(Library::Drives));
+        assert_eq!(drop_library("nam", true, amps), Ok(Library::ParametricAmps));
+        // No amp or drive tab open: a model has nowhere to go.
+        assert!(drop_library("nam", false, Tab::Backups).is_err());
+        assert!(drop_library("pnam", true, Tab::Backups).is_err());
+        assert_eq!(
+            drop_library("pnam", true, Tab::Library(Library::ParametricDrives)),
+            Ok(Library::ParametricDrives)
+        );
+        assert_eq!(
+            drop_library("pnam", true, drives),
+            Ok(Library::ParametricDrives)
+        );
+        assert_eq!(
+            drop_library("pnam", false, Tab::Library(Library::ParametricAmps)),
+            Ok(Library::Amps)
+        );
+        assert!(drop_library("txt", false, Tab::Backups).is_err());
+    }
+
+    #[test]
+    fn parametric_models_are_coloured_and_named_as_their_plain_kin() {
+        assert_eq!(
+            model_category(Library::ParametricAmps),
+            model_category(Library::Amps)
+        );
+        assert_eq!(
+            model_category(Library::ParametricDrives),
+            model_category(Library::Drives)
+        );
+        assert_eq!(model_category(Library::ParametricDrives), "Distortion");
+        assert_eq!(library_noun_of(Library::ParametricAmps), "Parametric amp");
     }
 
     /// A capture says what it models and how big its network is.

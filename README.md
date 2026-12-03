@@ -68,9 +68,9 @@ model-shelf and pedal-knob design instead of reproducing VoidX Control's UI:
   export and clear presets; manage NAM amp and drive models; import/export mono
   IRs or pair two slots as a stereo WAV. Uploads are acknowledged chunk by
   chunk and read back in full before success is reported. The Parametric NAM
-  and VxAmp libraries of firmware 2.4 are backed up and restored; the command
-  line also manages Parametric NAM models, but the window does not show these
-  libraries yet.
+  and VxAmp libraries of firmware 2.4 are backed up and restored; Parametric
+  NAM amps and drives also have their own pages in the window and on the
+  command line, while VxAmp models are not shown or imported yet.
 - **Verified backup and restore.** A private `.vxbundle` holds exact padded
   bytes for presets, both IR channels and every NAM slot plus safe global
   settings. Every size and SHA-256 is checked before use. Persistent GUI edits
