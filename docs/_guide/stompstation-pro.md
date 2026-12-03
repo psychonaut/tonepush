@@ -26,9 +26,16 @@ until it restarts.
 
 Firmware 2.4 adds Parametric NAM amps and drives and VxAmp models, each in a
 library of its own. TonePush backs them up, checks them and restores them with
-the other libraries, as exact bytes, but it cannot list, import or export them
-yet. Those libraries were empty on the pedal the 2.4.4 and 2.5.3 checks ran
-on, so restoring a model into one is not hardware-verified.
+the other libraries, as exact bytes. On the command line, `parametric-amps` and
+`parametric-drives` list, export and import Parametric NAM models (`.pnam`
+files), and rename, move and clear them like the other libraries; `vxamps`
+lists, renames, moves and clears VxAmp models and saves a slot's exact bytes
+with `export-raw`, but cannot import or convert them, because no VxAmp file
+format is known yet. The window does not show these libraries yet. The
+Parametric NAM drive on the pedal used for the 2.4.4 and 2.5.3 checks exported
+byte for byte as the `.pnam` file it came from; importing one and restoring a
+model into these libraries is not hardware-verified yet, and the VxAmp library
+was empty.
 
 Firmware 2.2 stops answering over USB once the computer has used the pedal
 as a sound card (PipeWire and Windows do so on their own), unless requests
@@ -241,6 +248,8 @@ tonepush pro select 1
 tonepush pro set 'root\app\amp\gain' 42
 tonepush pro export presets 1 clean.vxpreset
 tonepush pro export amps 1 amp.nam
+tonepush pro list parametric-drives
+tonepush pro export parametric-drives 1 drive.pnam
 tonepush pro export-stereo-ir 1 2 room.wav
 tonepush pro backup stompstation.vxbundle
 tonepush pro verify-backup stompstation.vxbundle
