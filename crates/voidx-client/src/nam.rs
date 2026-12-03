@@ -99,9 +99,31 @@ fn decode_content(blob: &[u8], capacity: usize) -> Result<Vec<u8>> {
     Ok(content)
 }
 
-/// A Parametric NAM model carries a hypernetwork and the list of knobs it
-/// exposes. A plain `.nam` has neither, and the pedal's parametric player
-/// refuses it, so it is kept out of these libraries (and the other way round).
+/// Whether a parsed `config` object belongs to a Parametric NAM model: it lists
+/// the knobs the model exposes in `params`, or it carries a hypernetwork.
+fn is_parametric_config(config: &serde_json::Map<String, serde_json::Value>) -> bool {
+    config.contains_key("hypernet")
+        || config
+            .get("params")
+            .is_some_and(serde_json::Value::is_array)
+}
+
+/// Whether raw file bytes are a Parametric NAM model (`.pnam`), so a caller can
+/// route a file to the parametric libraries. Bytes that are not JSON, or have no
+/// `config` object, are not parametric.
+pub fn is_parametric(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .as_ref()
+        .and_then(|value| value.get("config"))
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(is_parametric_config)
+}
+
+/// A Parametric NAM model lists the knobs it exposes in `config.params`; its
+/// hypernetwork is optional. A plain `.nam` has no `params`, and the pedal's
+/// parametric player refuses it, so it is kept out of these libraries (and the
+/// other way round).
 fn validate_parametric(bytes: &[u8]) -> Result<()> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|error| Error::Format(format!("PNAM file is not valid JSON: {error}")))?;
@@ -117,14 +139,13 @@ fn validate_parametric(bytes: &[u8]) -> Result<()> {
             .get("weights")
             .is_some_and(serde_json::Value::is_array)
         && config.is_some_and(|config| {
-            config.contains_key("hypernet")
-                && config
-                    .get("params")
-                    .is_some_and(serde_json::Value::is_array)
+            config
+                .get("params")
+                .is_some_and(serde_json::Value::is_array)
         });
     if !parametric {
         return Err(Error::Format(
-            "not a Parametric NAM model: a .pnam has an architecture, weights, and a config with a hypernet and params".into(),
+            "not a Parametric NAM model: a .pnam has an architecture, weights, and a config with params".into(),
         ));
     }
     Ok(())
@@ -139,7 +160,7 @@ fn validate_document(bytes: &[u8]) -> Result<()> {
     if object
         .get("config")
         .and_then(serde_json::Value::as_object)
-        .is_some_and(|config| config.contains_key("hypernet"))
+        .is_some_and(is_parametric_config)
     {
         return Err(Error::Format(
             "this is a Parametric NAM model (.pnam); use the Parametric amps or drives library"
@@ -197,6 +218,27 @@ mod tests {
     #[test]
     fn an_oversized_parametric_model_is_rejected() {
         assert!(encode_parametric(PARAMETRIC, 64).is_err());
+    }
+
+    /// Public parametric models such as ConcatWaveNet list `params` without a
+    /// hypernetwork, and must still be accepted as Parametric NAM.
+    const CONCAT: &[u8] = br#"{"version":"1.0.0","architecture":"ConcatWaveNet","config":{"layers":[],"head":null,"head_scale":1.0,"params":[{"name":"gain","min":0.0,"max":1.0}]},"weights":[0.5,-0.5],"sample_rate":48000}"#;
+
+    #[test]
+    fn a_parametric_model_without_a_hypernet_is_accepted() {
+        let encoded = encode_parametric(CONCAT, 4096).unwrap();
+        assert_eq!(decode_parametric(&encoded, 4096).unwrap(), CONCAT);
+        assert!(encode(CONCAT, 4096).is_err());
+    }
+
+    #[test]
+    fn is_parametric_tells_plain_and_parametric_files_apart() {
+        assert!(!is_parametric(PLAIN));
+        assert!(is_parametric(PARAMETRIC));
+        assert!(is_parametric(CONCAT));
+        assert!(!is_parametric(b"not json"));
+        assert!(!is_parametric(b""));
+        assert!(!is_parametric(br#"{"version":"1"}"#));
     }
 
     #[test]
