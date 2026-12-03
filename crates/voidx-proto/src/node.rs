@@ -10,6 +10,9 @@ use crate::{DecodeError, Frame, NodePath};
 pub enum NodeKind {
     Item,
     Float,
+    /// A Parametric NAM control. Its wire value is the raw number between its
+    /// `min` and `max`; the style's `vmin`..`vmax` is the range the pedal shows.
+    Pfloat,
     Enum,
     PropertyList,
     List,
@@ -27,6 +30,7 @@ impl NodeKind {
         match self {
             Self::Item => "item",
             Self::Float => "float",
+            Self::Pfloat => "pfloat",
             Self::Enum => "enum",
             Self::PropertyList => "plist",
             Self::List => "list",
@@ -44,6 +48,7 @@ impl From<String> for NodeKind {
         match value.as_str() {
             "item" => Self::Item,
             "float" => Self::Float,
+            "pfloat" => Self::Pfloat,
             "enum" => Self::Enum,
             "plist" => Self::PropertyList,
             "list" => Self::List,
@@ -118,11 +123,25 @@ pub struct NodeDescription {
 }
 
 impl NodeDescription {
+    /// One field of the node's `style`, which the firmware writes as
+    /// `key:value;key:value;` (for example `visible:false;`). `None` when the
+    /// node has no style or the style has no such key.
+    pub fn style_field(&self, key: &str) -> Option<&str> {
+        self.extra
+            .get("style")?
+            .as_str()?
+            .split(';')
+            .find_map(|part| {
+                let (name, value) = part.split_once(':')?;
+                (name.trim() == key).then(|| value.trim())
+            })
+    }
+
     /// Validate a prospective live value against the schema the device itself
     /// advertised. Unknown and command-like nodes remain non-writable.
     pub fn validate_value(&self, value: &Value) -> Result<(), NodeValueError> {
         match self.kind.as_ref() {
-            Some(NodeKind::Float) => {
+            Some(NodeKind::Float | NodeKind::Pfloat) => {
                 let number = value.as_f64().filter(|number| number.is_finite()).ok_or(
                     NodeValueError::WrongType {
                         expected: "a finite number",
@@ -332,5 +351,46 @@ mod tests {
             .1
             .validate_value(&serde_json::json!("C"))
             .is_err());
+    }
+
+    /// A Parametric NAM control is a number in its raw range, as a float is,
+    /// and its kind is written under its own name.
+    #[test]
+    fn a_parametric_control_is_a_number_in_its_raw_range() {
+        let frame = Frame::parse(
+            br#"root\app\drive\p1:{"type":"pfloat","desc":"Parameter 1","value":0.5,"min":0.0,"max":1.0,"style":"vdef:5.000000;visible:true;vmax:10.000000;vmin:0.000000;vname:Drive;vtype:continuous;"}"#,
+        )
+        .unwrap();
+        let tree = NodeTree::from_frame(&frame).unwrap();
+        let node = &tree.nodes()[0].1;
+        assert_eq!(node.kind, Some(NodeKind::Pfloat));
+        assert_eq!(serde_json::to_value(&node.kind).unwrap(), "pfloat");
+        assert!(node.validate_value(&serde_json::json!(0.7)).is_ok());
+        assert!(node.validate_value(&serde_json::json!(1.5)).is_err());
+        assert!(node.validate_value(&serde_json::json!("0.7")).is_err());
+    }
+
+    /// A style is read by key as the pedal writes it, and a missing key or
+    /// style reads as nothing.
+    #[test]
+    fn a_style_field_is_read_by_key() {
+        let hidden: NodeDescription = serde_json::from_value(serde_json::json!({
+            "type": "plist", "desc": "Model", "style": "visible:false;",
+        }))
+        .unwrap();
+        assert_eq!(hidden.style_field("visible"), Some("false"));
+        assert_eq!(hidden.style_field("vname"), None);
+        let range: NodeDescription = serde_json::from_value(serde_json::json!({
+            "type": "pfloat", "desc": "Parameter 1",
+            "style": "vdef:5.000000;visible:true; vmax : 10.000000 ;vmin:0.000000;vname:Drive;vtype:continuous;",
+        }))
+        .unwrap();
+        assert_eq!(range.style_field("visible"), Some("true"));
+        assert_eq!(range.style_field("vmax"), Some("10.000000"));
+        assert_eq!(range.style_field("vname"), Some("Drive"));
+        assert_eq!(range.style_field("visibl"), None, "keys match whole");
+        let plain: NodeDescription =
+            serde_json::from_value(serde_json::json!({ "type": "float", "value": 1.0 })).unwrap();
+        assert_eq!(plain.style_field("visible"), None);
     }
 }

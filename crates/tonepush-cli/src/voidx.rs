@@ -690,7 +690,9 @@ fn import_name(provided: Option<&str>, file: &Path) -> Result<String> {
 fn parse_node_value(description: &NodeDescription, text: &str) -> Result<serde_json::Value> {
     let parsed = serde_json::from_str(text).ok();
     let value = match description.kind.as_ref() {
-        Some(NodeKind::Float) => parsed.unwrap_or_else(|| serde_json::Value::String(text.into())),
+        Some(NodeKind::Float | NodeKind::Pfloat) => {
+            parsed.unwrap_or_else(|| serde_json::Value::String(text.into()))
+        }
         Some(NodeKind::Enum | NodeKind::Array) => {
             let options = description.options.as_ref().or(description.items.as_ref());
             let raw_string = serde_json::Value::String(text.to_owned());
@@ -860,6 +862,23 @@ mod tests {
         ] {
             assert!(parse_node_value(&router, refused).is_err(), "{refused}");
         }
+    }
+
+    /// `pro set` takes a Parametric NAM control as its raw number, the one the
+    /// pedal's range holds, and refuses a number outside that range.
+    #[test]
+    fn a_parametric_control_is_set_as_a_number_in_its_raw_range() {
+        let control: NodeDescription = serde_json::from_value(serde_json::json!({
+            "type": "pfloat", "desc": "Parameter 1", "value": 0.5, "min": 0.0, "max": 1.0,
+            "style": "visible:true;vmax:10.000000;vmin:0.000000;vname:Drive;",
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_node_value(&control, "0.7").unwrap(),
+            serde_json::json!(0.7)
+        );
+        assert!(parse_node_value(&control, "1.5").is_err());
+        assert!(parse_node_value(&control, "loud").is_err());
     }
 
     #[test]
