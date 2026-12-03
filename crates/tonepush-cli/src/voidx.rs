@@ -15,6 +15,12 @@ pub(crate) enum Library {
     Irs,
     Amps,
     Drives,
+    /// Parametric NAM amps (firmware 2.4 and later).
+    ParametricAmps,
+    /// Parametric NAM drives (firmware 2.4 and later).
+    ParametricDrives,
+    /// VxAmp models (firmware 2.4 and later); only the raw device bytes.
+    Vxamps,
 }
 
 impl Library {
@@ -24,6 +30,9 @@ impl Library {
             Self::Irs => "root\\ir_list",
             Self::Amps => "root\\nam_amp",
             Self::Drives => "root\\nam_drive",
+            Self::ParametricAmps => "root\\pnam_list",
+            Self::ParametricDrives => "root\\pnam_drive",
+            Self::Vxamps => "root\\vxamp_list",
         }
     }
 }
@@ -47,7 +56,7 @@ pub(crate) enum Command {
         slot: usize,
         file: PathBuf,
     },
-    /// Export a preset, ordinary .nam JSON, or mono IR WAV.
+    /// Export a preset, ordinary .nam JSON, a .pnam, or mono IR WAV.
     Export {
         library: Library,
         #[arg(value_parser = one_based_slot)]
@@ -62,7 +71,7 @@ pub(crate) enum Command {
         right: usize,
         file: PathBuf,
     },
-    /// Import a preset, .nam model, or mono 48 kHz IR into a slot.
+    /// Import a preset, .nam model, .pnam model, or mono 48 kHz IR into a slot.
     Import {
         library: Library,
         #[arg(value_parser = one_based_slot)]
@@ -637,8 +646,17 @@ fn export_blob(library: Library, blob: &[u8], capacity: usize) -> Result<Vec<u8>
         )?
         .encode()?),
         Library::Amps | Library::Drives => Ok(voidx_client::nam::decode(blob, capacity)?),
+        Library::ParametricAmps | Library::ParametricDrives => {
+            Ok(voidx_client::nam::decode_parametric(blob, capacity)?)
+        }
+        Library::Vxamps => bail!(VXAMP_FORMAT),
     }
 }
+
+/// No VxAmp file has been seen yet, so TonePush moves their bytes unchanged
+/// and does not claim to know what is inside.
+const VXAMP_FORMAT: &str =
+    "VxAmp models have no known file format yet; export-raw saves a slot's exact bytes";
 
 fn import_blob(library: Library, source: &[u8], capacity: usize) -> Result<Vec<u8>> {
     match library {
@@ -651,6 +669,10 @@ fn import_blob(library: Library, source: &[u8], capacity: usize) -> Result<Vec<u
             Ok(blobs.into_iter().next().expect("one checked channel"))
         }
         Library::Amps | Library::Drives => Ok(voidx_client::nam::encode(source, capacity)?),
+        Library::ParametricAmps | Library::ParametricDrives => {
+            Ok(voidx_client::nam::encode_parametric(source, capacity)?)
+        }
+        Library::Vxamps => bail!("{VXAMP_FORMAT}, and import would need one"),
     }
 }
 
@@ -747,6 +769,9 @@ fn library_name(library: Library) -> &'static str {
         Library::Irs => "IR",
         Library::Amps => "NAM amp",
         Library::Drives => "NAM drive",
+        Library::ParametricAmps => "Parametric NAM amp",
+        Library::ParametricDrives => "Parametric NAM drive",
+        Library::Vxamps => "VxAmp model",
     }
 }
 
@@ -835,5 +860,40 @@ mod tests {
         ] {
             assert!(parse_node_value(&router, refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn the_parametric_and_vxamp_libraries_are_the_firmware_lists() {
+        assert_eq!(Library::ParametricAmps.path(), "root\\pnam_list");
+        assert_eq!(Library::ParametricDrives.path(), "root\\pnam_drive");
+        assert_eq!(Library::Vxamps.path(), "root\\vxamp_list");
+        for (name, library) in [
+            ("parametric-amps", Library::ParametricAmps),
+            ("parametric-drives", Library::ParametricDrives),
+            ("vxamps", Library::Vxamps),
+        ] {
+            let parsed = <Library as ValueEnum>::from_str(name, false).unwrap();
+            assert_eq!(parsed.path(), library.path(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_parametric_model_goes_to_its_own_libraries_and_back() {
+        let model = br#"{"version":"1.0.0","architecture":"HyperA2","config":{"hypernet":{},"params":[]},"weights":[1]}"#;
+        let plain = br#"{"version":"0.5.4","architecture":"WaveNet","config":{},"weights":[1]}"#;
+        for library in [Library::ParametricAmps, Library::ParametricDrives] {
+            let blob = import_blob(library, model, 2048).unwrap();
+            assert_eq!(export_blob(library, &blob, 2048).unwrap(), model);
+            assert!(import_blob(library, plain, 2048).is_err());
+        }
+        for library in [Library::Amps, Library::Drives] {
+            assert!(import_blob(library, model, 2048).is_err());
+        }
+    }
+
+    #[test]
+    fn vxamp_models_are_not_converted_without_a_known_format() {
+        assert!(import_blob(Library::Vxamps, b"{}", 12288).is_err());
+        assert!(export_blob(Library::Vxamps, &[0; 12288], 12288).is_err());
     }
 }
