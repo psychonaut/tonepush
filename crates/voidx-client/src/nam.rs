@@ -14,6 +14,17 @@ use crate::{Error, Result};
 /// capacity. This matches the representation read from firmware 1.5.12.
 pub fn encode(source: &[u8], capacity: usize) -> Result<Vec<u8>> {
     validate_document(source)?;
+    encode_validated(source, capacity)
+}
+
+/// The same fixed-size representation for a Parametric NAM model (`.pnam`),
+/// which firmware 2.4 keeps in libraries of its own.
+pub fn encode_parametric(source: &[u8], capacity: usize) -> Result<Vec<u8>> {
+    validate_parametric(source)?;
+    encode_validated(source, capacity)
+}
+
+fn encode_validated(source: &[u8], capacity: usize) -> Result<Vec<u8>> {
     if source.len() > capacity {
         return Err(Error::Format(format!(
             "NAM document is {} bytes; the device slot holds {capacity}",
@@ -44,6 +55,19 @@ pub fn encode(source: &[u8], capacity: usize) -> Result<Vec<u8>> {
 /// Recover the ordinary `.nam` JSON from a fixed-size device blob. Both gzip's
 /// checksum and the exact uncompressed capacity are verified.
 pub fn decode(blob: &[u8], capacity: usize) -> Result<Vec<u8>> {
+    let content = decode_content(blob, capacity)?;
+    validate_document(&content)?;
+    Ok(content)
+}
+
+/// Recover the `.pnam` JSON of a Parametric NAM model from its device blob.
+pub fn decode_parametric(blob: &[u8], capacity: usize) -> Result<Vec<u8>> {
+    let content = decode_content(blob, capacity)?;
+    validate_parametric(&content)?;
+    Ok(content)
+}
+
+fn decode_content(blob: &[u8], capacity: usize) -> Result<Vec<u8>> {
     if blob.len() != capacity {
         return Err(Error::Format(format!(
             "NAM device blob is {} bytes; expected {capacity}",
@@ -72,8 +96,38 @@ pub fn decode(blob: &[u8], capacity: usize) -> Result<Vec<u8>> {
         .rposition(|byte| *byte != 0)
         .map(|end| padded[..=end].to_vec())
         .unwrap_or_default();
-    validate_document(&content)?;
     Ok(content)
+}
+
+/// A Parametric NAM model carries a hypernetwork and the list of knobs it
+/// exposes. A plain `.nam` has neither, and the pedal's parametric player
+/// refuses it, so it is kept out of these libraries (and the other way round).
+fn validate_parametric(bytes: &[u8]) -> Result<()> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| Error::Format(format!("PNAM file is not valid JSON: {error}")))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| Error::Format("PNAM document root is not an object".into()))?;
+    let config = object.get("config").and_then(serde_json::Value::as_object);
+    let parametric = object.get("version").is_some()
+        && object
+            .get("architecture")
+            .is_some_and(serde_json::Value::is_string)
+        && object
+            .get("weights")
+            .is_some_and(serde_json::Value::is_array)
+        && config.is_some_and(|config| {
+            config.contains_key("hypernet")
+                && config
+                    .get("params")
+                    .is_some_and(serde_json::Value::is_array)
+        });
+    if !parametric {
+        return Err(Error::Format(
+            "not a Parametric NAM model: a .pnam has an architecture, weights, and a config with a hypernet and params".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_document(bytes: &[u8]) -> Result<()> {
@@ -82,6 +136,16 @@ fn validate_document(bytes: &[u8]) -> Result<()> {
     let object = value
         .as_object()
         .ok_or_else(|| Error::Format("NAM document root is not an object".into()))?;
+    if object
+        .get("config")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|config| config.contains_key("hypernet"))
+    {
+        return Err(Error::Format(
+            "this is a Parametric NAM model (.pnam); use the Parametric amps or drives library"
+                .into(),
+        ));
+    }
     let current_shape = object.contains_key("architecture")
         && object.contains_key("config")
         && object.contains_key("weights");
@@ -104,6 +168,35 @@ mod tests {
         assert_eq!(encoded.len(), 1024);
         assert_eq!(&encoded[..3], &[0x1f, 0x8b, 0x08]);
         assert_eq!(decode(&encoded, 1024).unwrap(), source);
+    }
+
+    const PARAMETRIC: &[u8] = br#"{"version":"1.0.0","architecture":"HyperA2","config":{"hypernet":{"mode":"low_rank"},"params":[{"name":"gain"}]},"weights":[0.5,-0.5],"sample_rate":48000}"#;
+    const PLAIN: &[u8] =
+        br#"{"version":"0.5.4","architecture":"WaveNet","config":{"layers":[]},"weights":[1,2,3]}"#;
+
+    #[test]
+    fn a_parametric_model_round_trips_through_the_same_fixed_slot() {
+        let encoded = encode_parametric(PARAMETRIC, 4096).unwrap();
+        assert_eq!(encoded.len(), 4096);
+        assert_eq!(&encoded[..3], &[0x1f, 0x8b, 0x08]);
+        assert_eq!(decode_parametric(&encoded, 4096).unwrap(), PARAMETRIC);
+    }
+
+    #[test]
+    fn parametric_and_plain_models_stay_in_their_own_libraries() {
+        assert!(encode_parametric(PLAIN, 4096).is_err());
+        assert!(encode(PARAMETRIC, 4096).is_err());
+        let plain = encode(PLAIN, 4096).unwrap();
+        assert!(decode_parametric(&plain, 4096).is_err());
+        let parametric = encode_parametric(PARAMETRIC, 4096).unwrap();
+        assert!(decode(&parametric, 4096).is_err());
+        assert!(encode_parametric(br#"{"version":"1"}"#, 4096).is_err());
+        assert!(encode_parametric(b"not json", 4096).is_err());
+    }
+
+    #[test]
+    fn an_oversized_parametric_model_is_rejected() {
+        assert!(encode_parametric(PARAMETRIC, 64).is_err());
     }
 
     #[test]
