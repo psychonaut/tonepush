@@ -38,15 +38,31 @@ pub(crate) fn slot_label(index: usize) -> String {
     )
 }
 
-/// The tabs of the PRO's page.
-const TABS: [Tab; 6] = [
-    Tab::Backups,
-    Tab::Library(Library::Amps),
-    Tab::Library(Library::Drives),
-    Tab::Library(Library::Irs),
-    Tab::Settings,
-    Tab::Firmware,
-];
+/// The tabs of the PRO's page, in the order the page and the device card list
+/// them. The Parametric NAM libraries are there only when the pedal has them.
+fn tabs_of(snapshot: Option<&Snapshot>) -> Vec<Tab> {
+    let mut tabs = vec![
+        Tab::Backups,
+        Tab::Library(Library::Amps),
+        Tab::Library(Library::Drives),
+        Tab::Library(Library::Irs),
+    ];
+    tabs.extend(
+        PARAMETRIC_LIBRARIES
+            .into_iter()
+            .filter(|library| {
+                snapshot.is_some_and(|snapshot| {
+                    snapshot
+                        .libraries
+                        .iter()
+                        .any(|state| state.library == *library)
+                })
+            })
+            .map(Tab::Library),
+    );
+    tabs.extend([Tab::Settings, Tab::Firmware]);
+    tabs
+}
 
 impl Panel {
     fn presets(&self) -> Option<&LibraryState> {
@@ -502,7 +518,8 @@ impl Panel {
     /// its NAM and impulse response libraries with what they hold, its
     /// settings and its firmware.
     pub(crate) fn pages(&self) -> Vec<shell::PedalPage> {
-        TABS.iter()
+        tabs_of(self.snapshot.as_ref())
+            .iter()
             .map(|tab| match tab {
                 Tab::Backups => shell::PedalPage {
                     label: "Backups".to_owned(),
@@ -539,7 +556,7 @@ impl Panel {
 
     /// Show one of the PRO's own pages, by its place in that list.
     pub(crate) fn open_page(&mut self, index: usize) {
-        if let Some(tab) = TABS.get(index) {
+        if let Some(tab) = tabs_of(self.snapshot.as_ref()).get(index) {
             self.tab = *tab;
         }
     }
@@ -994,6 +1011,12 @@ impl Panel {
         if (self.update_mode || self.firmware.is_some()) && snapshot.is_none() {
             return self.update_mode_page(root);
         }
+        let page_tabs = tabs_of(snapshot.as_ref());
+        if !page_tabs.contains(&self.tab) {
+            // The pedal does not have the library this page was on, so its
+            // backups show instead.
+            self.tab = Tab::Backups;
+        }
         egui::Panel::top("pro-pedal-head")
             .exact_size(if snapshot.is_some() {
                 shell::PAGE_HEAD_WITH_TABS
@@ -1064,7 +1087,7 @@ impl Panel {
                 if reconnect {
                     self.ask_connect();
                 }
-                let tabs: Vec<(&str, Option<String>)> = TABS
+                let tabs: Vec<(&str, Option<String>)> = page_tabs
                     .iter()
                     .map(|tab| match tab {
                         Tab::Backups => ("Backups", None),
@@ -1080,14 +1103,14 @@ impl Panel {
                         Tab::Firmware => ("Firmware", None),
                     })
                     .collect();
-                let selected = TABS
+                let selected = page_tabs
                     .iter()
                     .position(|tab| *tab == self.tab)
                     .unwrap_or_default();
                 ui.horizontal(|ui| {
                     ui.add_space(20.0);
                     if let Some(index) = theme::tabs(ui, &tabs, selected) {
-                        self.tab = TABS[index];
+                        self.tab = page_tabs[index];
                     }
                 });
             });
@@ -1479,6 +1502,76 @@ mod tests {
         panel.rollback = None;
         panel.read_only = Some("firmware 2.0.10 is not verified".to_owned());
         assert_eq!(panel.unlock_offer(), None, "read only: nothing to unlock");
+    }
+
+    /// The Parametric NAM tabs are there only for a pedal that lists them,
+    /// and the settings and firmware tabs stay last.
+    #[test]
+    fn parametric_tabs_show_only_where_the_pedal_has_them() {
+        let parametric = |tabs: &[Tab]| {
+            tabs.iter()
+                .filter(|tab| {
+                    matches!(
+                        tab,
+                        Tab::Library(Library::ParametricAmps | Library::ParametricDrives)
+                    )
+                })
+                .count()
+        };
+        let mut snapshot = demo_snapshot();
+        assert_eq!(parametric(&tabs_of(None)), 0);
+        assert_eq!(
+            parametric(&tabs_of(Some(&snapshot))),
+            0,
+            "firmware before 2.4 lists none"
+        );
+        let amps = snapshot
+            .libraries
+            .iter()
+            .find(|state| state.library == Library::Amps)
+            .cloned()
+            .expect("the demo has NAM amps");
+        snapshot.libraries.push(LibraryState {
+            library: Library::ParametricAmps,
+            info: BlobList {
+                path: NodePath::new("root\\pnam_list").expect("a valid node path"),
+                ..amps.info
+            },
+        });
+        let tabs = tabs_of(Some(&snapshot));
+        assert_eq!(parametric(&tabs), 1);
+        assert!(tabs.contains(&Tab::Library(Library::ParametricAmps)));
+        assert!(matches!(tabs.last(), Some(Tab::Firmware)));
+        assert!(matches!(tabs.get(tabs.len() - 2), Some(Tab::Settings)));
+    }
+
+    /// The device card's pages and the page's tabs are one list, so a page
+    /// the card names opens that tab.
+    #[test]
+    fn a_device_card_page_opens_the_tab_it_names() {
+        let mut snapshot = demo_snapshot();
+        let drives = snapshot
+            .libraries
+            .iter()
+            .find(|state| state.library == Library::Drives)
+            .cloned()
+            .expect("the demo has NAM drives");
+        snapshot.libraries.push(LibraryState {
+            library: Library::ParametricDrives,
+            info: BlobList {
+                path: NodePath::new("root\\pnam_drive").expect("a valid node path"),
+                ..drives.info
+            },
+        });
+        let mut panel = Panel::new(egui::Context::default());
+        panel.snapshot = Some(snapshot);
+        let index = panel
+            .pages()
+            .iter()
+            .position(|page| page.label == "Parametric drives")
+            .expect("the card lists the parametric drives");
+        panel.open_page(index);
+        assert!(matches!(panel.tab, Tab::Library(Library::ParametricDrives)));
     }
 
     #[test]
