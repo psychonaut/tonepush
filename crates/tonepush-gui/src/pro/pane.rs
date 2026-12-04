@@ -991,8 +991,9 @@ impl Panel {
                     .small()
                     .trailing(Icon::ChevronDown)
                     .min_width(width)
+                    .max_width(width)
                     .show(&mut child)
-                    .on_hover_text(format!("{}: choose", node_label(path, description)));
+                    .on_hover_text(format!("{}: {shown}", node_label(path, description)));
                 theme::menu(220.0).max_height(320.0).show(&button, |ui| {
                     for choice in choices {
                         let chosen = choice == current;
@@ -1456,13 +1457,10 @@ fn model_cell(ui: &mut Ui, model: &ModelCell, height: f32) -> Option<Asked> {
         // The models scroll under the heading, which stays put.
         ui.scroll_area(360.0, |ui| {
             if model.choices.is_empty() {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "The pedal holds no {}s yet",
-                        library_noun(model.library).to_lowercase()
-                    ))
-                    .color(theme::muted()),
-                );
+                ui.label(format!(
+                    "The pedal holds no {}s yet",
+                    library_noun(model.library).to_lowercase()
+                ));
             }
             for (slot, name) in &model.choices {
                 let value = Value::String(name.clone());
