@@ -14,6 +14,24 @@ fn layout(ui: &Ui, text: &str, font: egui::FontId, colour: Color32) -> Arc<Galle
     ui.painter().layout_no_wrap(text.to_owned(), font, colour)
 }
 
+/// One line of text cut to `width` with an ellipsis.
+fn elided_layout(
+    ui: &Ui,
+    text: &str,
+    font: egui::FontId,
+    colour: Color32,
+    width: f32,
+) -> Arc<Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, colour);
+    job.wrap = egui::text::TextWrapping {
+        max_width: width.max(8.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.painter().layout_job(job)
+}
+
 fn centred_galley(ui: &Ui, galley: Arc<Galley>, left: f32, centre_y: f32) {
     let pos = Pos2::new(left, centre_y - galley.size().y / 2.0);
     ui.painter().galley(pos, galley, Color32::PLACEHOLDER);
@@ -103,6 +121,7 @@ pub struct Button<'a> {
     size: Size,
     enabled: bool,
     min_width: f32,
+    max_width: f32,
 }
 
 impl<'a> Button<'a> {
@@ -116,6 +135,7 @@ impl<'a> Button<'a> {
             size: Size::Medium,
             enabled: true,
             min_width: 0.0,
+            max_width: f32::INFINITY,
         }
     }
 
@@ -172,6 +192,13 @@ impl<'a> Button<'a> {
         self
     }
 
+    /// The widest the button may grow: a label that would make it wider is
+    /// cut with an ellipsis, so a long choice stays inside its cell.
+    pub fn max_width(mut self, width: f32) -> Self {
+        self.max_width = width;
+        self
+    }
+
     pub fn show(self, ui: &mut Ui) -> Response {
         let Button {
             label,
@@ -182,6 +209,7 @@ impl<'a> Button<'a> {
             size,
             enabled,
             min_width,
+            max_width,
         } = self;
         let weight = if tone == Tone::Ghost {
             Weight::Medium
@@ -199,7 +227,7 @@ impl<'a> Button<'a> {
                 Tone::DangerLine => (danger(), danger()),
             }
         };
-        let text_galley =
+        let mut text_galley =
             (!label.is_empty()).then(|| layout(ui, label, font(size.font(), weight), ink));
         let hint_galley = hint.map(|hint| layout(ui, hint, medium(11.0), alpha(ink, 0.7)));
         let gap = if size == Size::Small { 6.0 } else { 7.0 };
@@ -223,6 +251,14 @@ impl<'a> Button<'a> {
             parts += 1;
         }
         width += gap * (parts.max(1) - 1) as f32;
+        if let Some(galley) = text_galley.clone().filter(|_| width > max_width) {
+            // Everything but the label keeps its size; the label gets what is
+            // left under the cap.
+            let room = galley.size().x - (width - max_width);
+            let cut = elided_layout(ui, label, font(size.font(), weight), ink, room);
+            width += cut.size().x - galley.size().x;
+            text_galley = Some(cut);
+        }
         if label.is_empty() && icon.is_some() && trailing.is_none() {
             // An icon on its own is a square.
             width = size.height();
@@ -2278,6 +2314,45 @@ pub fn paint_footswitch(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A dropdown's long choice (Parametric NAM beside the knobs of a cell
+    /// 70 points wide) is cut to the width its cell gives it, and a label
+    /// that fits is left alone.
+    #[test]
+    fn a_capped_button_cuts_a_long_label_to_its_width() {
+        let ctx = egui::Context::default();
+        install(&ctx, Appearance::Dark);
+        let (mut free, mut capped, mut short) = (0.0, 0.0, 0.0);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let menu = |label| Button::new(label).small().trailing(Icon::ChevronDown);
+            free = menu("Parametric NAM").show(ui).rect.width();
+            capped = menu("Parametric NAM").max_width(66.0).show(ui).rect.width();
+            short = menu("NAM").max_width(66.0).show(ui).rect.width();
+        })
+        .drop_without_applying_deltas();
+        assert!(free > 66.0, "the whole label needs {free}");
+        assert!(capped <= 66.0, "the capped button is {capped} wide");
+        assert!(
+            short < 66.0 && short == menu_width_of("NAM", &ctx),
+            "a short label keeps its own width ({short})"
+        );
+    }
+
+    fn menu_width_of(label: &str, ctx: &egui::Context) -> f32 {
+        let mut width = 0.0;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            width = Button::new(label)
+                .small()
+                .trailing(Icon::ChevronDown)
+                .show(ui)
+                .rect
+                .width();
+        })
+        .drop_without_applying_deltas();
+        width
+    }
+
     use super::knob_drag_delta;
 
     #[test]

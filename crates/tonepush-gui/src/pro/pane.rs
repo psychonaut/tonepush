@@ -992,8 +992,9 @@ impl Panel {
                     .small()
                     .trailing(Icon::ChevronDown)
                     .min_width(width)
+                    .max_width(width)
                     .show(&mut child)
-                    .on_hover_text(format!("{}: choose", node_label(path, description)));
+                    .on_hover_text(format!("{}: {shown}", node_label(path, description)));
                 egui::Popup::menu(&button).gap(4.0).show(|ui| {
                     theme::menu_width(ui, 220.0);
                     egui::ScrollArea::vertical()
