@@ -99,8 +99,18 @@ fn library_noun(library: Library) -> &'static str {
         Library::Drives => "NAM drive",
         Library::ParametricAmps => "Parametric amp",
         Library::ParametricDrives => "Parametric drive",
+        Library::Vxamps => "VxAmp model",
         Library::Irs => "Impulse response",
         Library::Presets => "Preset",
+    }
+}
+
+/// A library's noun in the middle of a sentence. Its words keep their own
+/// capitals where they have some, as "VxAmp" does.
+fn noun_in_sentence(library: Library) -> String {
+    match library {
+        Library::Vxamps => library_noun(library).to_owned(),
+        _ => library_noun(library).to_lowercase(),
     }
 }
 
@@ -1299,6 +1309,7 @@ fn library_counts(snapshot: &Snapshot) -> Vec<(&'static str, String)> {
                 Library::Drives => "NAM drives",
                 Library::ParametricAmps => "Parametric amps",
                 Library::ParametricDrives => "Parametric drives",
+                Library::Vxamps => "VxAmp models",
                 Library::Irs => "IRs",
             };
             let mut value = format!("{used} of {}", state.info.count);
@@ -1451,7 +1462,7 @@ fn model_cell(ui: &mut Ui, model: &ModelCell, height: f32) -> Option<Asked> {
         .show(&mut child)
         .on_hover_text(format!(
             "Choose another {} the pedal holds",
-            library_noun(model.library).to_lowercase()
+            noun_in_sentence(model.library)
         ));
     let mut asked = None;
     egui::Popup::menu(&button).gap(4.0).show(|ui| {
@@ -1468,7 +1479,7 @@ fn model_cell(ui: &mut Ui, model: &ModelCell, height: f32) -> Option<Asked> {
                     ui.label(
                         egui::RichText::new(format!(
                             "The pedal holds no {}s yet",
-                            library_noun(model.library).to_lowercase()
+                            noun_in_sentence(model.library)
                         ))
                         .color(theme::muted()),
                     );
@@ -1727,6 +1738,57 @@ mod tests {
                 "{path} is hidden: {shown:?}"
             );
         }
+    }
+
+    /// A VxAmp block picks its model from the pedal's VxAmp library: its
+    /// named slots are the choices, and the picker names the library.
+    #[test]
+    fn a_vxamp_block_picks_its_model_from_the_vxamp_library() {
+        let mut panel = panel_with(vec![
+            app_node(
+                "root\\app\\vxamp",
+                serde_json::json!({
+                    "type": "item", "desc": "VxAmp", "value": "",
+                    "style": "cat:Amp;mode:mini;",
+                }),
+            ),
+            app_node(
+                "root\\app\\vxamp\\model",
+                serde_json::json!({
+                    "type": "plist", "desc": "Model", "value": "Brit Plexi",
+                    "ref": "root\\vxamp_list",
+                }),
+            ),
+        ]);
+        let snapshot = panel.snapshot.as_mut().expect("the demo has a snapshot");
+        snapshot.libraries.push(LibraryState {
+            library: Library::Vxamps,
+            info: BlobList {
+                path: NodePath::new("root\\vxamp_list").expect("a valid node path"),
+                description: None,
+                size: 12_288,
+                count: 4,
+                chunk_size: 1024,
+                group: None,
+                gzip: false,
+                movable: true,
+                item_type: Some("vxamp".to_owned()),
+                names: vec![Some("Brit Plexi".into()), None, Some("Silver".into()), None],
+            },
+        });
+        let snapshot = panel.snapshot.as_ref().expect("the demo has a snapshot");
+        let face = panel.face_of(snapshot, "vxamp", false);
+        assert_eq!(face.models.len(), 1, "the model is a picker, not a control");
+        let model = &face.models[0];
+        assert_eq!(model.library, Library::Vxamps);
+        assert_eq!(
+            model.choices,
+            vec![(0, "Brit Plexi".to_owned()), (2, "Silver".to_owned())],
+            "the empty slots are not choices"
+        );
+        assert_eq!(library_noun(Library::Vxamps), "VxAmp model");
+        assert_eq!(noun_in_sentence(Library::Vxamps), "VxAmp model");
+        assert_eq!(noun_in_sentence(Library::Amps), "nam amp");
     }
 
     /// Firmware that writes no styles shows every node it has, as it did

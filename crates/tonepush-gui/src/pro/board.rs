@@ -65,6 +65,7 @@ pub(crate) fn tile_name(group: &str) -> String {
         "parametric_eq" => "Parametric EQ",
         "dtchr" => "Detune Chorus",
         "rotary" => "Rotary",
+        "vxamp" => "VxAmp",
         _ => return friendly_group(group),
     }
     .to_owned()
