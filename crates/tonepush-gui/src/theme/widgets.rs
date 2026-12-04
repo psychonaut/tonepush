@@ -15,6 +15,24 @@ fn layout(ui: &Ui, text: &str, font: egui::FontId, colour: Color32) -> Arc<Galle
     ui.painter().layout_no_wrap(text.to_owned(), font, colour)
 }
 
+/// One line of text cut to `width` with an ellipsis.
+fn elided_layout(
+    ui: &Ui,
+    text: &str,
+    font: egui::FontId,
+    colour: Color32,
+    width: f32,
+) -> Arc<Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, colour);
+    job.wrap = egui::text::TextWrapping {
+        max_width: width.max(8.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.painter().layout_job(job)
+}
+
 fn centred_galley(ui: &Ui, galley: Arc<Galley>, left: f32, centre_y: f32) {
     let pos = Pos2::new(left, centre_y - galley.size().y / 2.0);
     ui.painter().galley(pos, galley, Color32::PLACEHOLDER);
@@ -82,6 +100,7 @@ pub struct Button<'a> {
     size: Size,
     enabled: bool,
     min_width: f32,
+    max_width: f32,
 }
 
 impl<'a> Button<'a> {
@@ -95,6 +114,7 @@ impl<'a> Button<'a> {
             size: Size::Medium,
             enabled: true,
             min_width: 0.0,
+            max_width: f32::INFINITY,
         }
     }
 
@@ -151,6 +171,13 @@ impl<'a> Button<'a> {
         self
     }
 
+    /// The widest the button may grow: a label that would make it wider is
+    /// cut with an ellipsis, so a long choice stays inside its cell.
+    pub fn max_width(mut self, width: f32) -> Self {
+        self.max_width = width;
+        self
+    }
+
     pub fn show(self, ui: &mut Ui) -> Response {
         let Button {
             label,
@@ -161,11 +188,51 @@ impl<'a> Button<'a> {
             size,
             enabled,
             min_width,
+            max_width,
         } = self;
         let weight = if tone == Tone::Ghost {
             Weight::Medium
         } else {
             Weight::SemiBold
+        };
+        // fastframe-ui's button has no width cap, so a label that would make
+        // the button wider than `max_width` is cut here with an ellipsis,
+        // and everything but the label keeps its size.
+        let cut;
+        let label = if max_width.is_finite() && !label.is_empty() {
+            let controls = fastframe_ui::tokens(ui.ctx()).shape.controls;
+            let mut fixed = 2.0 * controls.paddings[size.fastframe()];
+            if icon.is_some() {
+                fixed += controls.icon_sizes[size.fastframe()] + 6.0;
+            }
+            if let Some(hint) = hint {
+                fixed += 5.0
+                    + layout(ui, hint, medium(11.0), Color32::PLACEHOLDER)
+                        .size()
+                        .x;
+            }
+            if trailing.is_some() {
+                fixed +=
+                    TRAILING - 3.0 + layout(ui, " ", medium(11.0), Color32::PLACEHOLDER).size().x;
+            }
+            let font_id = font(size.font(), weight);
+            let room = max_width - fixed;
+            if layout(ui, label, font_id.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x
+                > room
+            {
+                cut = elided_layout(ui, label, font_id, Color32::PLACEHOLDER, room)
+                    .rows
+                    .first()
+                    .map(|row| row.text())
+                    .unwrap_or_default();
+                cut.as_str()
+            } else {
+                label
+            }
+        } else {
+            label
         };
         // fastframe-ui's button takes one text and no trailing icon: the
         // hint rides in the label's layout, and room is left after it for
@@ -1602,7 +1669,7 @@ pub fn paint_footswitch(
 
 #[cfg(test)]
 mod tests {
-    use super::{knob_drag_delta, slider, split_button};
+    use super::{knob_drag_delta, slider, split_button, Button, Icon};
     use egui_kittest::kittest::Queryable;
 
     #[test]
@@ -1648,6 +1715,34 @@ mod tests {
         harness.get_by_label("Other ways to keep").click();
         harness.run_steps(2);
         harness.get_by_label("In another slot");
+    }
+
+    /// A dropdown's long choice (Parametric NAM beside the knobs of a cell
+    /// 70 points wide) is cut to the width its cell gives it, and a label
+    /// that fits is left alone.
+    #[test]
+    fn a_capped_button_cuts_a_long_label_to_its_width() {
+        let widths = std::cell::RefCell::new([0.0_f32; 3]);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(400.0, 300.0))
+            .build_ui(|ui| {
+                // Its fonts and look apply from the pass after.
+                if ui.ctx().cumulative_pass_nr() == 0 {
+                    crate::theme::install(ui.ctx(), crate::theme::Appearance::Dark);
+                    return;
+                }
+                let menu = |label| Button::new(label).small().trailing(Icon::ChevronDown);
+                *widths.borrow_mut() = [
+                    menu("Parametric NAM").show(ui).rect.width(),
+                    menu("Parametric NAM").max_width(66.0).show(ui).rect.width(),
+                    menu("NAM").max_width(66.0).show(ui).rect.width(),
+                ];
+            });
+        harness.run_steps(3);
+        let [free, capped, short] = *widths.borrow();
+        assert!(free > 66.0, "the whole label needs {free}");
+        assert!(capped <= 66.0, "the capped button is {capped} wide");
+        assert!(short < 66.0, "a short label keeps its own width ({short})");
     }
 
     #[test]
