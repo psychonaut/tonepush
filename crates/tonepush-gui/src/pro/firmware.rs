@@ -60,25 +60,29 @@ pub(crate) struct BackupFacts {
     /// backup has them. Older firmware has none.
     pub(crate) parametric_amps: Option<usize>,
     pub(crate) parametric_drives: Option<usize>,
+    /// The VxAmp models the backup holds, when it has the VxAmp library.
+    pub(crate) vxamps: Option<usize>,
 }
 
 impl BackupFacts {
-    /// The models a Parametric NAM library holds, or `None` when the backup
-    /// has no such library.
-    fn parametric(&self, library: Library) -> Option<usize> {
+    /// The models an optional library holds, or `None` when the backup has no
+    /// such library.
+    fn optional(&self, library: Library) -> Option<usize> {
         match library {
             Library::ParametricAmps => self.parametric_amps,
             Library::ParametricDrives => self.parametric_drives,
+            Library::Vxamps => self.vxamps,
             _ => None,
         }
     }
 
-    /// The Parametric NAM counts as the backup's sentence continues: ", 3
-    /// parametric amps", or nothing when there are none.
-    fn parametric_text(&self) -> String {
+    /// The optional libraries as the backup's sentence continues: ", 3
+    /// parametric amps, 16 VxAmp models", or nothing when there are none.
+    fn optional_text(&self) -> String {
         [
             (self.parametric_amps, "parametric amps"),
             (self.parametric_drives, "parametric drives"),
+            (self.vxamps, "VxAmp models"),
         ]
         .into_iter()
         .filter_map(|(count, label)| count.map(|count| format!(", {count} {label}")))
@@ -545,6 +549,7 @@ pub(crate) fn backup_facts(path: &Path) -> WorkResult<BackupFacts> {
         irs: count(Library::Irs),
         parametric_amps: present(Library::ParametricAmps),
         parametric_drives: present(Library::ParametricDrives),
+        vxamps: present(Library::Vxamps),
     })
 }
 
@@ -1221,7 +1226,7 @@ impl Panel {
                                             backup.amps,
                                             backup.drives,
                                             backup.irs,
-                                            backup.parametric_text()
+                                            backup.optional_text()
                                         ),
                                         theme::ok(),
                                     );
@@ -2217,9 +2222,9 @@ fn backup_box(ui: &mut Ui, flow: &Flow, working: Option<&(String, f32)>) {
             ui.add_space(8.0);
             theme::progress(ui, fraction, 6.0, done.then_some(Mood::Ok));
             ui.add_space(10.0);
-            // The libraries in the order a backup reads them. The Parametric
-            // NAM libraries come last, and only when the backup holds them or
-            // the read is on them.
+            // The libraries in the order a backup reads them. The optional
+            // libraries come last, and only when the backup holds them or the
+            // read is on them.
             let reading = working.map(|(what, _)| what.as_str()).unwrap_or_default();
             let counts = flow.backup.as_ref();
             let mut order = vec![
@@ -2228,8 +2233,8 @@ fn backup_box(ui: &mut Ui, flow: &Flow, working: Option<&(String, f32)>) {
                 Library::Amps,
                 Library::Drives,
             ];
-            order.extend(PARAMETRIC_LIBRARIES.into_iter().filter(|library| {
-                counts.is_some_and(|backup| backup.parametric(*library).is_some())
+            order.extend(OPTIONAL_LIBRARIES.into_iter().filter(|library| {
+                counts.is_some_and(|backup| backup.optional(*library).is_some())
                     || reading.contains(library.path())
             }));
             let current = order
@@ -2249,8 +2254,8 @@ fn backup_box(ui: &mut Ui, flow: &Flow, working: Option<&(String, f32)>) {
                         Library::Irs => backup.irs,
                         Library::Amps => backup.amps,
                         Library::Drives => backup.drives,
-                        Library::ParametricAmps | Library::ParametricDrives => {
-                            backup.parametric(*library).unwrap_or_default()
+                        Library::ParametricAmps | Library::ParametricDrives | Library::Vxamps => {
+                            backup.optional(*library).unwrap_or_default()
                         }
                     }
                     .to_string()
@@ -2524,19 +2529,37 @@ mod tests {
         assert!(sole_candidate(&[port("COM3"), port("COM4")]).is_err());
     }
 
-    /// A backup names its Parametric NAM libraries only when it holds them.
+    /// A backup names its optional libraries only when it holds them.
     #[test]
-    fn a_backup_names_its_parametric_libraries_only_when_it_holds_them() {
+    fn a_backup_names_its_optional_libraries_only_when_it_holds_them() {
         let mut facts = backup();
-        assert_eq!(facts.parametric_text(), "");
+        assert_eq!(facts.optional_text(), "");
         facts.parametric_amps = Some(3);
         facts.parametric_drives = Some(0);
         assert_eq!(
-            facts.parametric_text(),
+            facts.optional_text(),
             ", 3 parametric amps, 0 parametric drives"
         );
-        assert_eq!(facts.parametric(Library::ParametricAmps), Some(3));
-        assert_eq!(facts.parametric(Library::Amps), None);
+        assert_eq!(facts.optional(Library::ParametricAmps), Some(3));
+        assert_eq!(facts.optional(Library::Amps), None);
+        assert_eq!(facts.optional(Library::Vxamps), None);
+    }
+
+    /// The VxAmp count is named only for a backup that holds the library, and
+    /// it follows the parametric counts.
+    #[test]
+    fn a_backup_counts_its_vxamp_models_only_when_it_holds_the_library() {
+        let mut facts = backup();
+        assert_eq!(facts.vxamps, None, "a 2.3 backup has no VxAmp library");
+        assert_eq!(facts.optional(Library::Vxamps), None);
+        facts.vxamps = Some(16);
+        assert_eq!(facts.optional(Library::Vxamps), Some(16));
+        assert_eq!(facts.optional_text(), ", 16 VxAmp models");
+        facts.parametric_amps = Some(2);
+        assert_eq!(
+            facts.optional_text(),
+            ", 2 parametric amps, 16 VxAmp models"
+        );
     }
 
     fn image() -> ImageFacts {
@@ -2560,6 +2583,7 @@ mod tests {
             irs: 11,
             parametric_amps: None,
             parametric_drives: None,
+            vxamps: None,
         }
     }
 

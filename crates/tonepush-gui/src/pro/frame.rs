@@ -39,7 +39,8 @@ pub(crate) fn slot_label(index: usize) -> String {
 }
 
 /// The tabs of the PRO's page, in the order the page and the device card list
-/// them. The Parametric NAM libraries are there only when the pedal has them.
+/// them. The Parametric NAM and VxAmp libraries are there only when the pedal
+/// has them.
 fn tabs_of(snapshot: Option<&Snapshot>) -> Vec<Tab> {
     let mut tabs = vec![
         Tab::Backups,
@@ -48,7 +49,7 @@ fn tabs_of(snapshot: Option<&Snapshot>) -> Vec<Tab> {
         Tab::Library(Library::Irs),
     ];
     tabs.extend(
-        PARAMETRIC_LIBRARIES
+        OPTIONAL_LIBRARIES
             .into_iter()
             .filter(|library| {
                 snapshot.is_some_and(|snapshot| {
@@ -1543,6 +1544,54 @@ mod tests {
         assert!(tabs.contains(&Tab::Library(Library::ParametricAmps)));
         assert!(matches!(tabs.last(), Some(Tab::Firmware)));
         assert!(matches!(tabs.get(tabs.len() - 2), Some(Tab::Settings)));
+    }
+
+    /// The VxAmp tab is there only for a pedal that lists its library, after
+    /// the Parametric NAM tabs. Without it, a page on the tab falls back to
+    /// the backups, since the tab is no longer in the list.
+    #[test]
+    fn the_vxamp_tab_shows_only_where_the_pedal_lists_it_after_the_parametric_tabs() {
+        let mut snapshot = demo_snapshot();
+        let amps = snapshot
+            .libraries
+            .iter()
+            .find(|state| state.library == Library::Amps)
+            .cloned()
+            .expect("the demo has NAM amps");
+        assert!(
+            !tabs_of(Some(&snapshot)).contains(&Tab::Library(Library::Vxamps)),
+            "firmware before 2.4 lists none"
+        );
+        snapshot.libraries.push(LibraryState {
+            library: Library::Vxamps,
+            info: BlobList {
+                path: NodePath::new("root\\vxamp_list").expect("a valid node path"),
+                ..amps.info.clone()
+            },
+        });
+        snapshot.libraries.push(LibraryState {
+            library: Library::ParametricAmps,
+            info: BlobList {
+                path: NodePath::new("root\\pnam_list").expect("a valid node path"),
+                ..amps.info.clone()
+            },
+        });
+        let tabs = tabs_of(Some(&snapshot));
+        let place = |tab: Tab| {
+            tabs.iter()
+                .position(|listed| *listed == tab)
+                .expect("the tab is listed")
+        };
+        assert_eq!(
+            tabs.iter()
+                .filter(|tab| matches!(tab, Tab::Library(Library::Vxamps)))
+                .count(),
+            1
+        );
+        assert!(
+            place(Tab::Library(Library::ParametricAmps)) < place(Tab::Library(Library::Vxamps))
+        );
+        assert!(place(Tab::Library(Library::Vxamps)) < place(Tab::Settings));
     }
 
     /// The device card's pages and the page's tabs are one list, so a page
