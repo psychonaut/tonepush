@@ -43,9 +43,20 @@ const LIBRARIES: [Library; 4] = [
     Library::Drives,
 ];
 
-/// The Parametric NAM libraries. Only firmware that has them lists them, so
-/// each is found on the pedal rather than assumed, see [`optional_libraries`].
-const PARAMETRIC_LIBRARIES: [Library; 2] = [Library::ParametricAmps, Library::ParametricDrives];
+/// The libraries that only some firmware lists: the Parametric NAM libraries
+/// (2.4 and later) and the VxAmp library (2.4 and later). Each is found on the
+/// pedal rather than assumed, see [`optional_libraries`]. The order is the
+/// order their tabs and backup lines show.
+const OPTIONAL_LIBRARIES: [Library; 3] = [
+    Library::ParametricAmps,
+    Library::ParametricDrives,
+    Library::Vxamps,
+];
+
+/// Why TonePush does not import or export VxAmp models. The pedal's own
+/// software loads them, so the page says where to go instead.
+pub(crate) const VXAMP_WHY: &str =
+    "TonePush cannot convert or import VxAmp models yet; load them with VoidX Control";
 
 type PresetSlotWrite = (usize, Option<(String, Vec<u8>)>);
 
@@ -57,6 +68,7 @@ enum Library {
     Drives,
     ParametricAmps,
     ParametricDrives,
+    Vxamps,
 }
 
 impl Library {
@@ -68,6 +80,7 @@ impl Library {
             Self::Drives => "root\\nam_drive",
             Self::ParametricAmps => "root\\pnam_list",
             Self::ParametricDrives => "root\\pnam_drive",
+            Self::Vxamps => "root\\vxamp_list",
         }
     }
 
@@ -79,6 +92,7 @@ impl Library {
             Self::Drives => "NAM drives",
             Self::ParametricAmps => "Parametric amps",
             Self::ParametricDrives => "Parametric drives",
+            Self::Vxamps => "VxAmp",
         }
     }
 
@@ -88,23 +102,32 @@ impl Library {
             Self::Irs => "wav",
             Self::Amps | Self::Drives => "nam",
             Self::ParametricAmps | Self::ParametricDrives => "pnam",
+            Self::Vxamps => "vxamp",
         }
     }
 
     /// The file types an import dialog offers. A Parametric NAM library also
-    /// takes a plain `.nam`, which the pedal refuses with its reason.
+    /// takes a plain `.nam`, which the pedal refuses with its reason. A VxAmp
+    /// library offers nothing, since its models are not imported yet.
     fn import_extensions(self) -> &'static [&'static str] {
         match self {
             Self::Presets => &["vxpreset"],
             Self::Irs => &["wav"],
             Self::Amps | Self::Drives => &["nam"],
             Self::ParametricAmps | Self::ParametricDrives => &["pnam", "nam"],
+            Self::Vxamps => &[],
         }
     }
 
     /// Whether this library holds Parametric NAM models.
     fn is_parametric(self) -> bool {
         matches!(self, Self::ParametricAmps | Self::ParametricDrives)
+    }
+
+    /// Whether TonePush can write files into or out of this library. VxAmp
+    /// models have no known file format yet, so they can only be managed.
+    fn converts(self) -> bool {
+        !matches!(self, Self::Vxamps)
     }
 }
 
@@ -483,7 +506,7 @@ impl Panel {
             library_searches: BTreeMap::new(),
             target_slots: LIBRARIES
                 .into_iter()
-                .chain(PARAMETRIC_LIBRARIES)
+                .chain(OPTIONAL_LIBRARIES)
                 .map(|library| (library, 1))
                 .collect(),
             slot_renaming: None,
@@ -1391,6 +1414,10 @@ impl Panel {
 
     fn import_into_slot(&mut self, state: &LibraryState, index: usize) {
         let library = state.library;
+        if !library.converts() {
+            self.status = VXAMP_WHY.to_owned();
+            return;
+        }
         let label = if library == Library::Irs {
             "WAV impulse response"
         } else if library.is_parametric() {
@@ -3657,18 +3684,18 @@ fn backup_candidates() -> Option<Vec<PathBuf>> {
     Some(candidates)
 }
 
-/// The Parametric NAM libraries this pedal lists under `root`. Firmware before
-/// 2.4 lists none, and browsing one of them would fail, so the root is asked
-/// first.
+/// The optional libraries this pedal lists under `root`: the Parametric NAM
+/// and VxAmp ones. Firmware before 2.4 lists none, and browsing one of them
+/// would fail, so the root is asked first.
 fn optional_libraries(device: &mut Device<SerialLink>) -> voidx_client::Result<Vec<Library>> {
     let root = device.browse(NodePath::new("root")?)?;
-    Ok(parametric_in(root.nodes()))
+    Ok(optional_in(root.nodes()))
 }
 
-/// The Parametric NAM libraries among the nodes a browse of `root` returned,
-/// in the order TonePush shows them.
-fn parametric_in(nodes: &[(NodePath, NodeDescription)]) -> Vec<Library> {
-    PARAMETRIC_LIBRARIES
+/// The optional libraries among the nodes a browse of `root` returned, in the
+/// order TonePush shows them.
+fn optional_in(nodes: &[(NodePath, NodeDescription)]) -> Vec<Library> {
+    OPTIONAL_LIBRARIES
         .into_iter()
         .filter(|library| {
             nodes.iter().any(|(path, node)| {
@@ -3765,6 +3792,7 @@ fn import_blob(library: Library, source: &[u8], capacity: usize) -> WorkResult<V
         Library::ParametricAmps | Library::ParametricDrives => {
             Ok(voidx_client::nam::encode_parametric(source, capacity)?)
         }
+        Library::Vxamps => Err(WorkError::Other(VXAMP_WHY.into())),
     }
 }
 
@@ -3780,6 +3808,7 @@ fn export_blob(library: Library, blob: &[u8], capacity: usize) -> WorkResult<Vec
         Library::ParametricAmps | Library::ParametricDrives => {
             Ok(voidx_client::nam::decode_parametric(blob, capacity)?)
         }
+        Library::Vxamps => Err(WorkError::Other(VXAMP_WHY.into())),
     }
 }
 
@@ -4941,6 +4970,7 @@ pub(crate) mod demo {
                 irs: 11,
                 parametric_amps: None,
                 parametric_drives: None,
+                vxamps: None,
             };
             self.tab = Tab::Firmware;
             self.rollback_time = Some(UNIX_EPOCH + Duration::from_secs(half_past_two));
@@ -5171,26 +5201,43 @@ root\\app\\ir\\on_off:{\"value\":\"OFF\"}\r\n";
     }
 
     #[test]
-    fn parametric_libraries_are_found_only_where_the_pedal_lists_them() {
+    fn optional_libraries_are_found_only_where_the_pedal_lists_them() {
         let property_list = (
             NodePath::new("root\\pnam_drive").expect("a valid node path"),
             serde_json::from_value(serde_json::json!({ "type": "plist", "desc": "Not a list" }))
                 .expect("a valid node description"),
         );
         assert!(
-            parametric_in(&[]).is_empty(),
+            optional_in(&[]).is_empty(),
             "firmware before 2.4 lists none"
         );
         assert_eq!(
-            parametric_in(&[list_node("root\\pnam_list")]),
+            optional_in(&[list_node("root\\pnam_list")]),
             vec![Library::ParametricAmps]
         );
         assert_eq!(
-            parametric_in(&[list_node("root\\pnam_drive"), list_node("root\\pnam_list")]),
+            optional_in(&[list_node("root\\pnam_drive"), list_node("root\\pnam_list")]),
             vec![Library::ParametricAmps, Library::ParametricDrives]
         );
+        assert_eq!(
+            optional_in(&[
+                list_node("root\\vxamp_list"),
+                list_node("root\\pnam_drive"),
+                list_node("root\\pnam_list"),
+            ]),
+            vec![
+                Library::ParametricAmps,
+                Library::ParametricDrives,
+                Library::Vxamps
+            ],
+            "the VxAmp tab comes after the parametric ones"
+        );
+        assert_eq!(
+            optional_in(&[list_node("root\\vxamp_list")]),
+            vec![Library::Vxamps]
+        );
         assert!(
-            parametric_in(&[property_list]).is_empty(),
+            optional_in(&[property_list]).is_empty(),
             "a property list at the same path is not a library"
         );
     }
@@ -5209,6 +5256,34 @@ root\\app\\ir\\on_off:{\"value\":\"OFF\"}\r\n";
         assert_eq!(Library::Amps.import_extensions(), &["nam"]);
         assert!(Library::ParametricDrives.is_parametric());
         assert!(!Library::Drives.is_parametric());
+    }
+
+    #[test]
+    fn the_vxamp_library_is_managed_but_never_converted() {
+        assert_eq!(Library::Vxamps.path(), "root\\vxamp_list");
+        assert_eq!(Library::Vxamps.title(), "VxAmp");
+        assert_eq!(Library::Vxamps.extension(), "vxamp");
+        assert!(Library::Vxamps.import_extensions().is_empty());
+        assert!(!Library::Vxamps.is_parametric());
+        assert!(!Library::Vxamps.converts());
+        assert!(Library::ParametricAmps.converts());
+        assert!(Library::Presets.converts());
+    }
+
+    /// A VxAmp model's bytes are opaque to TonePush: neither direction
+    /// converts them, and neither touches the pedal with them.
+    #[test]
+    fn vxamp_bytes_are_neither_imported_nor_exported() {
+        let slot = [0u8; 12_288];
+        let Err(WorkError::Other(import)) = import_blob(Library::Vxamps, &slot, 12_288) else {
+            panic!("a VxAmp model is not imported");
+        };
+        assert_eq!(import, VXAMP_WHY);
+        let Err(WorkError::Other(export)) = export_blob(Library::Vxamps, &slot, 12_288) else {
+            panic!("a VxAmp model is not exported");
+        };
+        assert_eq!(export, VXAMP_WHY);
+        assert!(!VXAMP_WHY.contains('\u{2014}'), "no em dashes in UI text");
     }
 
     /// A parametric model is imported and exported by its own library only;

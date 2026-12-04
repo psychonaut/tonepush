@@ -39,16 +39,23 @@ on an open amp or drive page. A plain NAM model and a Parametric one are kept
 apart by their content, so a file never lands in the wrong library. When an amp
 or drive block is set to Parametric NAM, its pane shows the Parametric model
 picker and the controls that model defines, named and ranged as the pedal
-names them, and hides the plain NAM controls the way the pedal does. The
-window does not show VxAmp models yet.
+names them, and hides the plain NAM controls the way the pedal does.
+
+A VxAmp page lists the pedal's sixteen VxAmp slots and renames, moves and
+removes models like the other pages. It cannot import or export them: a VxAmp
+model is not a NAM file with another extension but the result of VoidX
+Control's own conversion, and TonePush neither does that conversion nor knows
+the format. Load VxAmp models with VoidX Control; the page, the backup and the
+rollback checks then see them as exact bytes.
 
 What has been run on a pedal: a Parametric NAM drive exported byte for byte as
 the `.pnam` file it came from (2.4.4 and 2.5.3), and a Parametric amp model
 (a free HyperWaveNet `.nam`) was imported on 2.5.3 under USB audio load, read
 back in full and matched the file. Restoring a model into these libraries, the
-window pages and the Parametric controls (their live writes and the linear
-scaling of their range) have not been checked against a pedal yet, and the
-VxAmp library was empty.
+window pages (Parametric and VxAmp, including rename, move and remove on a
+VxAmp model) and the Parametric controls (their live writes and the linear
+scaling of their range) have not been checked against a pedal yet. A VxAmp
+slot loaded by VoidX Control was read back with `export-raw` only.
 
 Firmware 2.2 stops answering over USB once the computer has used the pedal
 as a sound card (PipeWire and Windows do so on their own), unless requests

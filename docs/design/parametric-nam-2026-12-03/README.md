@@ -58,8 +58,9 @@ parametric-nam`. `origin/main` already had two dependency commits (#125,
 - Firmware 2.3.x. It is read only in TonePush; the 2.3.6 image was compared
   statically with 2.4.4 (strings only) and looks like 2.2 plus Global EQ, a
   CAPO/SYNTH pitch engine and Dual Amp, with only the 4 base libraries.
-- VxAmp: both libraries were empty and no sample file exists, so nothing is
-  known about the format of `.vxamp` slots (12288 bytes x 16, no gzip).
+- VxAmp: no `.vxamp` file has been seen, only one slot written by VoidX
+  Control (read back with `export-raw`, see the VxAmp notes below). Nothing
+  is known about the file format, so there is no import or export.
 
 ## Firmware facts worth keeping
 
@@ -78,11 +79,18 @@ parametric-nam`. `origin/main` already had two dependency commits (#125,
   `vmax`, `vdef` and `vtype` on the controls it defines.
 - The 2.5.3 schema has no snapshot, scene or bank nodes. A "snapshot" in
   this project's talk with the owner means a NAM or PNAM model file.
+- A VxAmp slot (one written by VoidX Control on 2.5.3, model "5150 6L6
+  Red"): 12288 bytes, the first 8256 used and the rest zero. Bytes 0 to 3 are
+  the used length as a little-endian u32 (8256), bytes 4 to 7 are zero, bytes
+  8 to 19 are the text `Amp model` padded with NULs, and the payload from
+  byte 20 is high entropy (about 7.93 bits per byte; zlib, raw deflate, bz2
+  and lzma all fail, and it is not plain float data). The name is not in the
+  slot. VoidX Control converts a NAM into this, so the format is Sonulab's.
 - New blocks since 2.2: `volume`, `vxamp`, `amp\nam2` (Dual Amp),
   `output\global_eq`, `pitch\engine`. The window shows them only through the
-  generic node walk: no tile names or icons for `volume` and `vxamp`
-  (`pro/board.rs` `tile_name`), `volume` has `cat:Expr` and so gets the Wah
-  colour, and Global EQ lands in the Master pane.
+  generic node walk: `vxamp` has a tile name ("VxAmp") but `volume` falls
+  back to the generic name, has `cat:Expr` and so gets the Wah colour, and
+  Global EQ lands in the Master pane.
 
 ## Next steps, in order
 
@@ -101,13 +109,17 @@ parametric-nam`. `origin/main` already had two dependency commits (#125,
 4. Decide with the owner the two open UI questions: the drive's own Volume
    (`lvl`) and a model's third control can both read "Volume" in the
    Parametric state, and the two-option `type` enum renders as a toggle.
-5. Tile names and icons for `volume` and `vxamp`, a colour for `volume`, then
+5. Tile name and icon for `volume` (`vxamp` has a name), a colour for `volume`, then
    Global EQ, pitch engine and Dual Amp panes. Check first how the generic
    walk renders them on a real pedal.
-6. VxAmp: get a `.vxamp` (Sonulab MagicMatch, Windows or macOS, free beta, or
-   Sonulab Amp Studio) and look at its bytes against a slot read with
-   `export-raw`. Only then add import, export and a window page. Until then
-   the CLI refuses to import and the window hides the library.
+6. VxAmp: get a `.vxamp` file (VoidX Control export, Sonulab MagicMatch on
+   Windows or macOS, free beta, or Sonulab Amp Studio) and compare its bytes
+   with a slot read by `export-raw`. If the file is the slot's used bytes,
+   add import and export (header check, zero padding to 12288 bytes) in the
+   CLI and the window. Until then the CLI refuses to import, and the window
+   page (list, rename, move, remove; import and export disabled) only
+   manages models. NAM files cannot simply be renamed: a NAM is about 280 KB
+   and a slot holds 12288 bytes.
 7. Smaller gaps left on purpose: a failed audition does not refresh the
    snapshot on the restore path; the worker round trip of the block refresh
    and the empty library line in the model popup have no test; `facts_of`
