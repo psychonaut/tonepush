@@ -24,7 +24,6 @@ hx-usb = { path = "crates/hx-usb", version = "0.13.0" }
 hx-catalog = { path = "crates/hx-catalog", version = "0.13.0" }
 voidx-proto = { path = "crates/voidx-proto", version = "0.13.0" }
 voidx-client = { path = "crates/voidx-client", version = "0.13.0" }
-nusb = "0.2"
 anyhow = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
