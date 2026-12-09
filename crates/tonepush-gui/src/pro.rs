@@ -53,11 +53,6 @@ const OPTIONAL_LIBRARIES: [Library; 3] = [
     Library::Vxamps,
 ];
 
-/// Why TonePush does not import or export VxAmp models. The pedal's own
-/// software loads them, so the page says where to go instead.
-pub(crate) const VXAMP_WHY: &str =
-    "TonePush cannot convert or import VxAmp models yet; load them with VoidX Control";
-
 type PresetSlotWrite = (usize, Option<(String, Vec<u8>)>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -107,15 +102,14 @@ impl Library {
     }
 
     /// The file types an import dialog offers. A Parametric NAM library also
-    /// takes a plain `.nam`, which the pedal refuses with its reason. A VxAmp
-    /// library offers nothing, since its models are not imported yet.
+    /// takes a plain `.nam`, which the pedal refuses with its reason.
     fn import_extensions(self) -> &'static [&'static str] {
         match self {
             Self::Presets => &["vxpreset"],
             Self::Irs => &["wav"],
             Self::Amps | Self::Drives => &["nam"],
             Self::ParametricAmps | Self::ParametricDrives => &["pnam", "nam"],
-            Self::Vxamps => &[],
+            Self::Vxamps => &["vxamp"],
         }
     }
 
@@ -124,9 +118,9 @@ impl Library {
         matches!(self, Self::ParametricAmps | Self::ParametricDrives)
     }
 
-    /// Whether TonePush can write files into or out of this library. VxAmp
-    /// models have no known file format yet, so they can only be managed.
-    fn converts(self) -> bool {
+    /// Whether TonePush can read a model's contents to show facts about it.
+    /// A VxAmp model's payload is Sonulab's own, so it is moved unread.
+    fn reads_model(self) -> bool {
         !matches!(self, Self::Vxamps)
     }
 }
@@ -1414,12 +1408,10 @@ impl Panel {
 
     fn import_into_slot(&mut self, state: &LibraryState, index: usize) {
         let library = state.library;
-        if !library.converts() {
-            self.status = VXAMP_WHY.to_owned();
-            return;
-        }
         let label = if library == Library::Irs {
             "WAV impulse response"
+        } else if library == Library::Vxamps {
+            "VxAmp model"
         } else if library.is_parametric() {
             "Parametric NAM model"
         } else {
@@ -3792,7 +3784,7 @@ fn import_blob(library: Library, source: &[u8], capacity: usize) -> WorkResult<V
         Library::ParametricAmps | Library::ParametricDrives => {
             Ok(voidx_client::nam::encode_parametric(source, capacity)?)
         }
-        Library::Vxamps => Err(WorkError::Other(VXAMP_WHY.into())),
+        Library::Vxamps => Ok(voidx_client::vxamp::encode(source, capacity)?),
     }
 }
 
@@ -3808,7 +3800,7 @@ fn export_blob(library: Library, blob: &[u8], capacity: usize) -> WorkResult<Vec
         Library::ParametricAmps | Library::ParametricDrives => {
             Ok(voidx_client::nam::decode_parametric(blob, capacity)?)
         }
-        Library::Vxamps => Err(WorkError::Other(VXAMP_WHY.into())),
+        Library::Vxamps => Ok(voidx_client::vxamp::decode(blob, capacity)?),
     }
 }
 
@@ -5259,31 +5251,37 @@ root\\app\\ir\\on_off:{\"value\":\"OFF\"}\r\n";
     }
 
     #[test]
-    fn the_vxamp_library_is_managed_but_never_converted() {
+    fn the_vxamp_library_takes_vxamp_files_and_is_not_read() {
         assert_eq!(Library::Vxamps.path(), "root\\vxamp_list");
         assert_eq!(Library::Vxamps.title(), "VxAmp");
         assert_eq!(Library::Vxamps.extension(), "vxamp");
-        assert!(Library::Vxamps.import_extensions().is_empty());
+        assert_eq!(Library::Vxamps.import_extensions(), &["vxamp"]);
         assert!(!Library::Vxamps.is_parametric());
-        assert!(!Library::Vxamps.converts());
-        assert!(Library::ParametricAmps.converts());
-        assert!(Library::Presets.converts());
+        assert!(!Library::Vxamps.reads_model());
+        assert!(Library::ParametricAmps.reads_model());
+        assert!(Library::Presets.reads_model());
     }
 
-    /// A VxAmp model's bytes are opaque to TonePush: neither direction
-    /// converts them, and neither touches the pedal with them.
+    /// A VxAmp model's bytes are Sonulab's own: the file is the slot, checked
+    /// by its header and moved unchanged in both directions, and nothing else
+    /// is taken for one.
     #[test]
-    fn vxamp_bytes_are_neither_imported_nor_exported() {
-        let slot = [0u8; 12_288];
-        let Err(WorkError::Other(import)) = import_blob(Library::Vxamps, &slot, 12_288) else {
-            panic!("a VxAmp model is not imported");
+    fn a_vxamp_file_is_the_slot_unchanged_and_other_files_are_refused() {
+        let mut model = vec![0u8; 12_288];
+        model[..4].copy_from_slice(&8256u32.to_le_bytes());
+        model[8..17].copy_from_slice(b"Amp model");
+        model[20..8256].fill(0x5a);
+        let Ok(blob) = import_blob(Library::Vxamps, &model, 12_288) else {
+            panic!("a VxAmp model imports");
         };
-        assert_eq!(import, VXAMP_WHY);
-        let Err(WorkError::Other(export)) = export_blob(Library::Vxamps, &slot, 12_288) else {
-            panic!("a VxAmp model is not exported");
+        assert_eq!(blob, model);
+        let Ok(file) = export_blob(Library::Vxamps, &blob, 12_288) else {
+            panic!("a VxAmp slot exports");
         };
-        assert_eq!(export, VXAMP_WHY);
-        assert!(!VXAMP_WHY.contains('\u{2014}'), "no em dashes in UI text");
+        assert_eq!(file, model);
+        assert!(import_blob(Library::Vxamps, b"{}", 12_288).is_err());
+        assert!(export_blob(Library::Vxamps, &[0u8; 12_288], 12_288).is_err());
+        assert!(import_blob(Library::Amps, &model, 12_288).is_err());
     }
 
     /// A parametric model is imported and exported by its own library only;

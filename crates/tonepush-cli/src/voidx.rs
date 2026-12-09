@@ -19,7 +19,7 @@ pub(crate) enum Library {
     ParametricAmps,
     /// Parametric NAM drives (firmware 2.4 and later).
     ParametricDrives,
-    /// VxAmp models (firmware 2.4 and later); only the raw device bytes.
+    /// VxAmp models (firmware 2.4 and later); a `.vxamp` file is the slot's bytes.
     Vxamps,
 }
 
@@ -56,7 +56,7 @@ pub(crate) enum Command {
         slot: usize,
         file: PathBuf,
     },
-    /// Export a preset, ordinary .nam JSON, a .pnam, or mono IR WAV.
+    /// Export a preset, ordinary .nam JSON, a .pnam, a .vxamp, or mono IR WAV.
     Export {
         library: Library,
         #[arg(value_parser = one_based_slot)]
@@ -71,7 +71,7 @@ pub(crate) enum Command {
         right: usize,
         file: PathBuf,
     },
-    /// Import a preset, .nam model, .pnam model, or mono 48 kHz IR into a slot.
+    /// Import a preset, .nam, .pnam or .vxamp model, or mono 48 kHz IR into a slot.
     Import {
         library: Library,
         #[arg(value_parser = one_based_slot)]
@@ -649,14 +649,9 @@ fn export_blob(library: Library, blob: &[u8], capacity: usize) -> Result<Vec<u8>
         Library::ParametricAmps | Library::ParametricDrives => {
             Ok(voidx_client::nam::decode_parametric(blob, capacity)?)
         }
-        Library::Vxamps => bail!(VXAMP_FORMAT),
+        Library::Vxamps => Ok(voidx_client::vxamp::decode(blob, capacity)?),
     }
 }
-
-/// No VxAmp file has been seen yet, so TonePush moves their bytes unchanged
-/// and does not claim to know what is inside.
-const VXAMP_FORMAT: &str =
-    "VxAmp models have no known file format yet; export-raw saves a slot's exact bytes";
 
 fn import_blob(library: Library, source: &[u8], capacity: usize) -> Result<Vec<u8>> {
     match library {
@@ -672,7 +667,7 @@ fn import_blob(library: Library, source: &[u8], capacity: usize) -> Result<Vec<u
         Library::ParametricAmps | Library::ParametricDrives => {
             Ok(voidx_client::nam::encode_parametric(source, capacity)?)
         }
-        Library::Vxamps => bail!("{VXAMP_FORMAT}, and import would need one"),
+        Library::Vxamps => Ok(voidx_client::vxamp::encode(source, capacity)?),
     }
 }
 
@@ -911,8 +906,16 @@ mod tests {
     }
 
     #[test]
-    fn vxamp_models_are_not_converted_without_a_known_format() {
+    fn a_vxamp_model_goes_to_its_library_unchanged_and_other_files_do_not() {
+        let mut model = vec![0u8; 12288];
+        model[..4].copy_from_slice(&8256u32.to_le_bytes());
+        model[8..17].copy_from_slice(b"Amp model");
+        model[20..8256].fill(0x5a);
+        let blob = import_blob(Library::Vxamps, &model, 12288).unwrap();
+        assert_eq!(blob, model);
+        assert_eq!(export_blob(Library::Vxamps, &blob, 12288).unwrap(), model);
         assert!(import_blob(Library::Vxamps, b"{}", 12288).is_err());
         assert!(export_blob(Library::Vxamps, &[0; 12288], 12288).is_err());
+        assert!(import_blob(Library::Amps, &model, 12288).is_err());
     }
 }

@@ -70,8 +70,9 @@ model-shelf and pedal-knob design instead of reproducing VoidX Control's UI:
   chunk and read back in full before success is reported. The Parametric NAM
   and VxAmp libraries of firmware 2.4 are backed up and restored; Parametric
   NAM amps and drives also have their own pages in the window and on the
-  command line, and VxAmp models can be listed, renamed, moved and removed
-  there, but not imported or converted yet (use VoidX Control for that).
+  command line, and VxAmp models (`.vxamp` files) can be imported, exported,
+  renamed, moved and removed there. TonePush moves their bytes unchanged and
+  does not convert NAM files into them.
 - **Verified backup and restore.** A private `.vxbundle` holds exact padded
   bytes for presets, both IR channels and every NAM slot plus safe global
   settings. Every size and SHA-256 is checked before use. Persistent GUI edits
