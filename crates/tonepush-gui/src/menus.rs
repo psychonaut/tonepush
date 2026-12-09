@@ -10,9 +10,10 @@ use egui::Pos2;
 use crate::audition::Arrows;
 use crate::cloud;
 use crate::devices::{self, Marker, Refusal, Verdict};
+use crate::dialogs;
 use crate::library;
 use crate::theme::{self, Icon, Tier};
-use crate::{App, CloudAction, LibColumn, LibraryView};
+use crate::{App, CloudAction, LibColumn, LibraryView, Pick};
 
 /// What a row menu is for.
 #[derive(Clone, Debug, PartialEq)]
@@ -1097,15 +1098,33 @@ impl App {
         if let [row] = rows {
             return self.export_for_the_web(*row);
         }
-        let Some(dir) = rfd::FileDialog::new()
-            .set_title(format!("Where to put the {} tones", rows.len()))
-            .pick_folder()
-        else {
-            return;
-        };
+        // The library can change while the dialog is open, so it is the
+        // tones that are remembered, not their rows.
+        let hashes = rows
+            .iter()
+            .filter_map(|&row| self.lib_entries.get(row))
+            .map(|entry| entry.hash.clone())
+            .collect();
+        self.dialogs.ask(
+            dialogs::Kind::Folder,
+            dialogs::Request::new().title(format!("Where to put the {} tones", rows.len())),
+            Pick::ExportRows(hashes),
+        );
+    }
+
+    /// Several tones for the web, into the folder the person chose.
+    pub(crate) fn export_rows_to(&mut self, hashes: &[String], dir: &std::path::Path) {
+        let rows: Vec<usize> = hashes
+            .iter()
+            .filter_map(|hash| {
+                self.lib_entries
+                    .iter()
+                    .position(|entry| &entry.hash == hash)
+            })
+            .collect();
         let done = rows
             .iter()
-            .filter(|&&row| self.export_for_the_web_to(row, &dir))
+            .filter(|&&row| self.export_for_the_web_to(row, dir))
             .count();
         self.note(format!("exported {done} tones to {}", dir.display()));
     }
@@ -1116,18 +1135,25 @@ impl App {
         let Some((_, setlist)) = self.lib_setlists.get(index).cloned() else {
             return;
         };
-        let Some(parent) = rfd::FileDialog::new()
-            .set_title("Where to put the setlist")
-            .pick_folder()
-        else {
-            return;
-        };
+        self.dialogs.ask(
+            dialogs::Kind::Folder,
+            dialogs::Request::new().title("Where to put the setlist"),
+            Pick::ExportSetlist(Box::new(setlist)),
+        );
+    }
+
+    /// A setlist, into a folder of its own inside the one the person chose.
+    pub(crate) fn export_setlist_to(
+        &mut self,
+        setlist: &library::Setlist,
+        parent: &std::path::Path,
+    ) {
         let dir = parent.join(crate::sanitise(&format!(
             "{} v{}",
             setlist.name,
             setlist.revision()
         )));
-        match self.write_setlist_files(&setlist, &dir) {
+        match self.write_setlist_files(setlist, &dir) {
             Ok(count) => self.note(format!(
                 "exported {} with {count} tones to {}",
                 setlist.name,
@@ -1454,7 +1480,7 @@ mod tests {
     use super::*;
     use crate::devices::Marker;
     use crate::session::{Cmd, Evt};
-    use crate::{Connection, LibEntry};
+    use crate::{Connection, LibEntry, RowAction};
     use std::sync::mpsc;
 
     fn app() -> (App, mpsc::Sender<Evt>, mpsc::Receiver<Cmd>) {
@@ -1723,5 +1749,222 @@ mod tests {
         app.confirm_setlist_delete = None;
         app.remove_setlist_version(0);
         assert_eq!(library::setlists().len(), 1, "the other version stays");
+    }
+
+    /// The library's scratch folder with a folder of this name in it.
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(std::env::var("TONEPUSH_LIBRARY").unwrap()).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Answer the open dialog the way the person would, and act on it.
+    fn answered(app: &mut App, path: &std::path::Path) {
+        app.dialogs.answer(Some(path));
+        app.settle_dialogs();
+        assert!(!app.dialogs.is_open());
+    }
+
+    #[test]
+    fn exporting_a_tone_for_the_web_asks_for_a_folder_and_writes_both_files() {
+        let _scratch = library::tests::Scratch::new("dialog-web");
+        let (mut app, _events, _cmds) = app();
+        app.lib_entries = vec![tone("Dream Pop", Marker::pro("1.5"))];
+
+        app.export_rows(&[0]);
+        let (kind, request, pick) = app.dialogs.asked().unwrap();
+        assert_eq!(kind, dialogs::Kind::Folder);
+        assert_eq!(request.title_text(), Some("Where to put the tone"));
+        assert!(matches!(pick, Pick::ExportForWeb(_)));
+        let out = scratch_dir("web");
+        assert!(
+            !out.join("Dream Pop.vxpreset").exists(),
+            "not before the answer"
+        );
+
+        answered(&mut app, &out);
+        assert!(out.join("Dream Pop.vxpreset").exists());
+        assert!(out.join("Dream Pop.json").exists());
+    }
+
+    #[test]
+    fn exporting_several_tones_asks_once_and_finds_them_by_what_they_are() {
+        let _scratch = library::tests::Scratch::new("dialog-rows");
+        let (mut app, _events, _cmds) = app();
+        let first = tone("Dream Pop", Marker::pro("1.5"));
+        let second = tone("Doom Fuzz", Marker::pro("1.5"));
+        app.lib_entries = vec![first.clone(), second.clone()];
+
+        app.export_rows(&[0, 1]);
+        let (kind, request, pick) = app.dialogs.asked().unwrap();
+        assert_eq!(kind, dialogs::Kind::Folder);
+        assert_eq!(request.title_text(), Some("Where to put the 2 tones"));
+        assert_eq!(
+            *pick,
+            Pick::ExportRows(vec![first.hash.clone(), second.hash.clone()])
+        );
+
+        // The list is sorted again while the dialog is open.
+        app.lib_entries = vec![second, first];
+        let out = scratch_dir("rows");
+        answered(&mut app, &out);
+        assert!(out.join("Dream Pop.vxpreset").exists());
+        assert!(out.join("Doom Fuzz.vxpreset").exists());
+        assert!(app
+            .log
+            .last()
+            .is_some_and(|line| line.starts_with("exported 2 tones")));
+    }
+
+    #[test]
+    fn exporting_a_setlist_asks_for_a_folder_and_writes_into_one_of_its_own() {
+        let _scratch = library::tests::Scratch::new("dialog-setlist");
+        let (mut app, _events, _cmds) = app();
+        let dream = tone("Dream Pop", Marker::hx("Stomp"));
+        let mut setlist = library::Setlist {
+            name: "Album release show".to_owned(),
+            slots: vec![library::Slot::default(); 4],
+            ..Default::default()
+        };
+        setlist.slots[2] = library::Slot {
+            hash: dream.hash.clone(),
+            name: "Dream Pop".to_owned(),
+            file: String::new(),
+        };
+        library::save_setlist_version(&setlist).unwrap();
+        app.lib_setlists = library::setlists();
+
+        app.export_setlist(0);
+        let (kind, request, pick) = app.dialogs.asked().unwrap();
+        assert_eq!(kind, dialogs::Kind::Folder);
+        assert_eq!(request.title_text(), Some("Where to put the setlist"));
+        assert!(matches!(pick, Pick::ExportSetlist(_)));
+
+        let out = scratch_dir("setlist-out");
+        answered(&mut app, &out);
+        let written = std::fs::read_dir(&out).unwrap().count();
+        assert_eq!(written, 1, "one folder for the setlist");
+        assert!(app
+            .log
+            .last()
+            .is_some_and(|line| line.starts_with("exported Album release show")));
+    }
+
+    #[test]
+    fn a_preset_row_exports_to_a_file_and_imports_a_tone_aimed_at_it() {
+        let _scratch = library::tests::Scratch::new("dialog-row");
+        let (mut app, _events, cmds) = app();
+        online(&mut app);
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+
+        app.row_action(1, RowAction::Export);
+        let (kind, request, pick) = app.dialogs.asked().unwrap();
+        assert_eq!(kind, dialogs::Kind::SaveFile);
+        assert_eq!(request.file_name_text(), Some("Plexi Crunch.hxpreset"));
+        assert_eq!(request.extensions(), ["hxpreset"]);
+        assert_eq!(*pick, Pick::ExportPreset(1));
+        assert!(cmds.try_recv().is_err(), "nothing before the answer");
+        let file = scratch_dir("row").join("Plexi Crunch.hxpreset");
+        answered(&mut app, &file);
+        assert!(cmds.try_recv().is_ok(), "the preset is read for the file");
+
+        app.row_action(3, RowAction::Import);
+        let (kind, request, pick) = app.dialogs.asked().unwrap();
+        assert_eq!(kind, dialogs::Kind::OpenFile);
+        assert_eq!(request.extensions(), ["hxpreset", "hlx"]);
+        assert_eq!(*pick, Pick::ImportTone(3));
+        let tone_file = scratch_dir("row").join("Full Rig.hxpreset");
+        std::fs::write(
+            &tone_file,
+            include_bytes!("../../hx-proto/tests/fixtures/gen-04-full-rig.hxpreset"),
+        )
+        .unwrap();
+        answered(&mut app, &tone_file);
+        // No HX Edit model data is installed in a test, so the preview says
+        // what it needs; it was the chosen file that was handed to the reader.
+        assert!(app
+            .log
+            .last()
+            .is_some_and(|line| line.contains("needs HX Edit's model data")));
+    }
+
+    #[test]
+    fn backing_up_asks_where_and_restoring_checks_the_folder_chosen() {
+        let _scratch = library::tests::Scratch::new("dialog-backup");
+        let (mut app, _events, cmds) = app();
+        online(&mut app);
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+
+        app.dialogs.ask(
+            dialogs::Kind::SaveFile,
+            dialogs::Request::new(),
+            Pick::BackUp,
+        );
+        let out = scratch_dir("backups").join("pedal.hxbundle");
+        answered(&mut app, &out);
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::BackUp(path)) if path == out));
+
+        app.dialogs.ask(
+            dialogs::Kind::Folder,
+            dialogs::Request::new(),
+            Pick::Restore,
+        );
+        answered(&mut app, &scratch_dir("not-a-backup"));
+        assert!(app.status.starts_with("That is not a backup"));
+        assert!(app.restoring.is_none());
+    }
+
+    #[test]
+    fn impulse_responses_and_the_installer_use_the_chosen_file() {
+        let _scratch = library::tests::Scratch::new("dialog-ir");
+        let (mut app, _events, cmds) = app();
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+
+        app.dialogs.ask(
+            dialogs::Kind::OpenFile,
+            dialogs::Request::new(),
+            Pick::ImportIr,
+        );
+        let wav = scratch_dir("ir").join("Room.wav");
+        answered(&mut app, &wav);
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::LoadIr(path)) if path == wav));
+
+        app.dialogs.ask(
+            dialogs::Kind::SaveFile,
+            dialogs::Request::new(),
+            Pick::SaveIr { slot: 4 },
+        );
+        answered(&mut app, &wav);
+        assert!(matches!(
+            cmds.try_recv(),
+            Ok(Cmd::SaveIr { slot: 4, file }) if file == wav
+        ));
+
+        app.dialogs.ask(
+            dialogs::Kind::OpenFile,
+            dialogs::Request::new(),
+            Pick::HxInstaller,
+        );
+        answered(&mut app, &scratch_dir("installer").join("HX Edit.dmg"));
+        assert!(app
+            .onboarding_status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("reading HX Edit.dmg")));
+    }
+
+    #[test]
+    fn a_dialog_closed_without_a_choice_does_nothing() {
+        let _scratch = library::tests::Scratch::new("dialog-cancel");
+        let (mut app, _events, cmds) = app();
+        let _ = cmds.try_iter().collect::<Vec<_>>();
+        app.dialogs.ask(
+            dialogs::Kind::SaveFile,
+            dialogs::Request::new(),
+            Pick::BackUp,
+        );
+        app.dialogs.answer(None::<std::path::PathBuf>);
+        app.settle_dialogs();
+        assert!(!app.dialogs.is_open());
+        assert!(cmds.try_recv().is_err());
     }
 }

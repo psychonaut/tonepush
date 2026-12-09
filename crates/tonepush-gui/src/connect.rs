@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
+use crate::dialogs;
 use crate::shell;
 use crate::theme::{self, Icon, Tier};
-use crate::{App, Connection};
+use crate::{App, Connection, Pick};
 
 /// Where HX Edit is downloaded from.
 const HX_EDIT: &str = "https://line6.com/software/";
@@ -639,13 +640,13 @@ impl App {
             match hx_catalog::extract::installer_in_downloads() {
                 Some(installer) => self.extract_resources(installer),
                 None => {
-                    if let Some(installer) = rfd::FileDialog::new()
-                        .set_title("Choose HX Edit's installer")
-                        .add_filter("HX Edit installer", &["dmg", "exe"])
-                        .pick_file()
-                    {
-                        self.extract_resources(installer);
-                    }
+                    self.dialogs.ask(
+                        dialogs::Kind::OpenFile,
+                        dialogs::Request::new()
+                            .title("Choose HX Edit's installer")
+                            .filter("HX Edit installer", &["dmg", "exe"]),
+                        Pick::HxInstaller,
+                    );
                 }
             }
         }

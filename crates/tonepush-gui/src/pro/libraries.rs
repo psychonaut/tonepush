@@ -1102,16 +1102,14 @@ impl Panel {
         if export {
             match &pair {
                 Some((left, base)) => {
-                    if let Some(file) = rfd::FileDialog::new()
-                        .set_file_name(format!("{}.wav", sanitise(base)))
-                        .save_file()
-                    {
-                        let _ = self.tx.send(Cmd::ExportStereo {
+                    self.dialogs.ask(
+                        dialogs::Kind::SaveFile,
+                        dialogs::Request::new().file_name(format!("{}.wav", sanitise(base))),
+                        Pick::ExportStereo {
                             left: *left,
                             right: left + 1,
-                            file,
-                        });
-                    }
+                        },
+                    );
                 }
                 None => self.export_slot(library, slot, &name),
             }
@@ -1181,18 +1179,13 @@ impl Panel {
     }
 
     /// Write one slot's file out.
-    fn export_slot(&mut self, library: Library, index: usize, name: &str) {
+    pub(super) fn export_slot(&mut self, library: Library, index: usize, name: &str) {
         let stem = sanitise(if name.is_empty() { "slot" } else { name });
-        if let Some(file) = rfd::FileDialog::new()
-            .set_file_name(format!("{stem}.{}", library.extension()))
-            .save_file()
-        {
-            let _ = self.tx.send(Cmd::Export {
-                library,
-                index,
-                file,
-            });
-        }
+        self.dialogs.ask(
+            dialogs::Kind::SaveFile,
+            dialogs::Request::new().file_name(format!("{stem}.{}", library.extension())),
+            Pick::ExportSlot { library, index },
+        );
     }
 }
 

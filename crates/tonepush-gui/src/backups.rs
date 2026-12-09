@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use egui::{CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use hx_usb::backup::Manifest;
 
+use crate::dialogs;
 use crate::theme::{self, Icon, Mood, Tier};
-use crate::{shell, App, Cmd, Connection};
+use crate::{shell, App, Cmd, Connection, Pick};
 
 /// The note a set-aside copy carries of why it was set aside. A copy
 /// without one restores all the same; it only cannot say why it exists.
@@ -769,49 +770,52 @@ impl App {
                 .clicked();
         });
         if backup {
-            if let Some(dir) = rfd::FileDialog::new()
-                .set_title("Where to put the backup")
-                .set_file_name(format!("{}.hxbundle", crate::sanitise(&self.device)))
-                .save_file()
-            {
-                self.note("backing up the pedal".to_owned());
-                self.send(Cmd::BackUp(dir));
-            }
+            self.dialogs.ask(
+                dialogs::Kind::SaveFile,
+                dialogs::Request::new()
+                    .title("Where to put the backup")
+                    .file_name(format!("{}.hxbundle", crate::sanitise(&self.device))),
+                Pick::BackUp,
+            );
         }
         if restore {
-            if let Some(dir) = rfd::FileDialog::new()
-                .set_title("Choose a backup to restore")
-                .pick_folder()
-            {
-                match hx_usb::backup::open(&dir) {
-                    // The pedal refuses another kind's backup; say so before
-                    // asking anything.
-                    Ok(manifest) if manifest.device.trim() != self.device.trim() => {
-                        self.problem(format!(
-                            "That backup is from {}, not this {}",
-                            if manifest.device.trim().is_empty() {
-                                "another pedal".to_owned()
-                            } else {
-                                format!("a {}", manifest.device.trim())
-                            },
-                            self.device.trim()
-                        ));
-                    }
-                    Ok(manifest) => {
-                        let what = dir
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "the backup".to_owned());
-                        self.restoring = Some(Restoring {
-                            path: dir,
-                            manifest,
-                            what,
-                            differ: None,
-                        });
-                    }
-                    Err(e) => self.problem(format!("That is not a backup: {e}")),
-                }
+            self.dialogs.ask(
+                dialogs::Kind::Folder,
+                dialogs::Request::new().title("Choose a backup to restore"),
+                Pick::Restore,
+            );
+        }
+    }
+
+    /// Check the backup folder the person chose, and ask before restoring it.
+    pub(crate) fn begin_restore(&mut self, dir: std::path::PathBuf) {
+        match hx_usb::backup::open(&dir) {
+            // The pedal refuses another kind's backup; say so before asking
+            // anything.
+            Ok(manifest) if manifest.device.trim() != self.device.trim() => {
+                self.problem(format!(
+                    "That backup is from {}, not this {}",
+                    if manifest.device.trim().is_empty() {
+                        "another pedal".to_owned()
+                    } else {
+                        format!("a {}", manifest.device.trim())
+                    },
+                    self.device.trim()
+                ));
             }
+            Ok(manifest) => {
+                let what = dir
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "the backup".to_owned());
+                self.restoring = Some(Restoring {
+                    path: dir,
+                    manifest,
+                    what,
+                    differ: None,
+                });
+            }
+            Err(e) => self.problem(format!("That is not a backup: {e}")),
         }
     }
 

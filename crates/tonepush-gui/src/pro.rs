@@ -13,7 +13,7 @@ use voidx_client::backup::{self, ArmedRollback};
 use voidx_client::{BlobList, Device, Identity, SerialLink, UploadStep, WriteSafety};
 use voidx_proto::{NodeDescription, NodeKind, NodePath, Preset, Router};
 
-use crate::{config, theme, LibraryLookup};
+use crate::{config, dialogs, theme, LibraryLookup};
 
 mod board;
 mod firmware;
@@ -331,6 +331,8 @@ struct Confirmation {
 }
 
 pub(crate) struct Panel {
+    /// The file dialog that is open, if one is, and what its answer is for.
+    dialogs: dialogs::Dialogs<Pick>,
     tx: Sender<Cmd>,
     rx: Receiver<Evt>,
     /// Whether a Connect is with the worker and not yet answered.
@@ -438,7 +440,106 @@ pub(crate) struct Panel {
     route_focus: Option<String>,
 }
 
+/// What the answer to a file dialog is for. The dialog is open while the
+/// window goes on, so the question is remembered until the person answers.
+#[derive(Clone, Debug, PartialEq)]
+enum Pick {
+    /// A file to send to a library slot.
+    ImportSlot { library: Library, index: usize },
+    /// Where to write a library slot's file.
+    ExportSlot { library: Library, index: usize },
+    /// Where to write a stereo impulse response's two slots as one WAV.
+    ExportStereo { left: usize, right: usize },
+    /// Where to write a preset as a file.
+    ExportPreset(usize),
+    /// A preset file to replace a preset with.
+    ImportPreset(usize),
+    /// A place to back the pedal up to.
+    BackUp,
+    /// A backup folder to restore from.
+    Restore,
+    /// A backup folder to guard the pedal with.
+    UseRollback,
+    /// A firmware file to update with.
+    Firmware,
+}
+
 impl Panel {
+    /// Act on the answer to a file dialog, once the person gives it.
+    fn settle_dialogs(&mut self) {
+        let Some((pick, path)) = self.dialogs.take() else {
+            return;
+        };
+        match pick {
+            Pick::ImportSlot { library, index } => {
+                // The pedal may have changed while the dialog was open.
+                let state = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.libraries.iter().find(|s| s.library == library))
+                    .cloned();
+                match state {
+                    Some(state) => self.import_file(&state, index, path),
+                    None => self.status = format!("This pedal has no {} library", library.title()),
+                }
+            }
+            Pick::ExportSlot { library, index } => {
+                let _ = self.tx.send(Cmd::Export {
+                    library,
+                    index,
+                    file: path,
+                });
+            }
+            Pick::ExportStereo { left, right } => {
+                let _ = self.tx.send(Cmd::ExportStereo {
+                    left,
+                    right,
+                    file: path,
+                });
+            }
+            Pick::ExportPreset(index) => {
+                let _ = self.tx.send(Cmd::ReadPreset {
+                    index,
+                    target: ReadTarget::File(path),
+                });
+            }
+            Pick::ImportPreset(index) => {
+                let name = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("Preset")
+                    .to_owned();
+                self.confirmation = Some(Confirmation {
+                    question: format!("Replace {} with {name}?", slot_label(index)),
+                    action: "Write to the pedal",
+                    command: Cmd::Import {
+                        library: Library::Presets,
+                        index,
+                        name,
+                        file: path,
+                    },
+                });
+            }
+            Pick::BackUp => {
+                let _ = self.tx.send(Cmd::Backup(path));
+            }
+            Pick::Restore => {
+                self.confirmation = Some(Confirmation {
+                    action: "Restore the pedal",
+                    question: format!(
+                        "Restore every library and safe setting from {}?",
+                        path.display()
+                    ),
+                    command: Cmd::Restore(path),
+                });
+            }
+            Pick::UseRollback => {
+                let _ = self.tx.send(Cmd::UseRollback(path));
+            }
+            Pick::Firmware => self.firmware_begin(path),
+        }
+    }
+
     /// Stop the connection's check or backup between two slot reads. Live
     /// editing goes on; saving waits for a backup.
     pub(crate) fn skip_check(&mut self) {
@@ -452,6 +553,7 @@ impl Panel {
         let (events, rx) = mpsc::channel();
         let wanted = Arc::new(AtomicI64::new(0));
         let skip = Arc::new(AtomicBool::new(false));
+        let dialogs_ctx = ctx.clone();
         if cfg!(test) {
             // A test builds an App, and an App builds this panel: nothing a
             // test asks of it may reach a StompStation PRO that happens to
@@ -474,6 +576,7 @@ impl Panel {
             });
         }
         let mut panel = Self {
+            dialogs: dialogs::Dialogs::new(dialogs_ctx),
             tx,
             rx,
             connecting: false,
@@ -558,6 +661,7 @@ impl Panel {
     }
 
     pub(crate) fn drain(&mut self) {
+        self.settle_dialogs();
         loop {
             match self.rx.try_recv() {
                 Ok(Evt::Looked) => self.connecting = false,
@@ -1417,13 +1521,11 @@ impl Panel {
         } else {
             "NAM model"
         };
-        let Some(file) = rfd::FileDialog::new()
-            .add_filter(label, library.import_extensions())
-            .pick_file()
-        else {
-            return;
-        };
-        self.import_file(state, index, file);
+        self.dialogs.ask(
+            dialogs::Kind::OpenFile,
+            dialogs::Request::new().filter(label, library.import_extensions()),
+            Pick::ImportSlot { library, index },
+        );
     }
 
     /// Import a file into a slot, asking first when that replaces something.
@@ -5820,5 +5922,240 @@ root\\app\\ir\\on_off:{\"value\":\"OFF\"}\r\n";
         // Looking again starts afresh.
         app.pro.reconnect();
         assert_eq!(app.pro.connect_failure(), None);
+    }
+
+    /// A panel showing the demo pedal, with what it sends within reach.
+    fn demo_panel() -> (Panel, mpsc::Receiver<Cmd>) {
+        let mut panel = Panel::new(egui::Context::default());
+        let (commands, _) = panel.stand_in();
+        panel.show_demo();
+        (panel, commands)
+    }
+
+    /// The dialog a click opened, answered the way the person would.
+    fn answer(panel: &mut Panel, path: &str) {
+        panel.dialogs.answer(Some(path));
+        panel.settle_dialogs();
+        assert!(!panel.dialogs.is_open());
+    }
+
+    #[test]
+    fn exporting_a_slot_asks_where_without_holding_the_window() {
+        let (mut panel, commands) = demo_panel();
+        panel.export_slot(Library::Amps, 3, "Plexi");
+        let (kind, request, pick) = panel.dialogs.asked().unwrap();
+        assert_eq!(kind, dialogs::Kind::SaveFile);
+        assert_eq!(request.file_name_text(), Some("Plexi.nam"));
+        assert_eq!(
+            *pick,
+            Pick::ExportSlot {
+                library: Library::Amps,
+                index: 3
+            }
+        );
+        // Nothing is sent until the person has chosen.
+        panel.settle_dialogs();
+        assert!(commands.try_recv().is_err());
+
+        answer(&mut panel, "/tmp/opencode/Plexi.nam");
+        match commands.try_recv() {
+            Ok(Cmd::Export {
+                library,
+                index,
+                file,
+            }) => {
+                assert_eq!((library, index), (Library::Amps, 3));
+                assert_eq!(file, PathBuf::from("/tmp/opencode/Plexi.nam"));
+            }
+            _ => panic!("the export is sent once a file is chosen"),
+        }
+    }
+
+    #[test]
+    fn a_dialog_closed_without_a_choice_sends_nothing() {
+        let (mut panel, commands) = demo_panel();
+        panel.export_slot(Library::Amps, 3, "Plexi");
+        panel.dialogs.answer(None::<PathBuf>);
+        panel.settle_dialogs();
+        assert!(!panel.dialogs.is_open());
+        assert!(commands.try_recv().is_err());
+        assert!(panel.confirmation.is_none());
+    }
+
+    #[test]
+    fn importing_into_a_slot_offers_that_library_s_file_types() {
+        let (mut panel, _commands) = demo_panel();
+        let state = panel.snapshot.as_ref().unwrap().libraries[2].clone();
+        assert_eq!(state.library, Library::Amps);
+        panel.import_into_slot(&state, 5);
+        let (kind, request, pick) = panel.dialogs.asked().unwrap();
+        assert_eq!(kind, dialogs::Kind::OpenFile);
+        assert_eq!(request.extensions(), ["nam"]);
+        assert_eq!(
+            *pick,
+            Pick::ImportSlot {
+                library: Library::Amps,
+                index: 5
+            }
+        );
+    }
+
+    #[test]
+    fn a_file_chosen_for_a_free_slot_is_sent_and_for_an_occupied_one_asks_first() {
+        let (mut panel, commands) = demo_panel();
+        let state = panel.snapshot.as_ref().unwrap().libraries[2].clone();
+        let free = (0..state.info.count)
+            .find(|slot| state.info.names.get(*slot).is_none_or(Option::is_none))
+            .expect("the demo pedal has a free amp slot");
+        let used = (0..state.info.count)
+            .find(|slot| state.info.names.get(*slot).is_some_and(Option::is_some))
+            .expect("the demo pedal has an amp");
+
+        panel.import_into_slot(&state, free);
+        answer(&mut panel, "/tmp/opencode/Marshall.nam");
+        assert!(panel.confirmation.is_none());
+        match commands.try_recv() {
+            Ok(Cmd::Import {
+                library,
+                index,
+                name,
+                file,
+            }) => {
+                assert_eq!((library, index), (Library::Amps, free));
+                assert_eq!(name, "Marshall");
+                assert_eq!(file, PathBuf::from("/tmp/opencode/Marshall.nam"));
+            }
+            _ => panic!("a free slot is written without asking"),
+        }
+
+        panel.import_into_slot(&state, used);
+        answer(&mut panel, "/tmp/opencode/Marshall.nam");
+        let confirmation = panel.confirmation.as_ref().expect("replacing asks first");
+        assert_eq!(confirmation.action, "Write to pedal");
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_stereo_impulse_response_is_saved_where_the_person_chose() {
+        let (mut panel, commands) = demo_panel();
+        panel.dialogs.ask(
+            dialogs::Kind::SaveFile,
+            dialogs::Request::new().file_name("Room.wav"),
+            Pick::ExportStereo { left: 4, right: 5 },
+        );
+        answer(&mut panel, "/tmp/opencode/Room.wav");
+        match commands.try_recv() {
+            Ok(Cmd::ExportStereo { left, right, file }) => {
+                assert_eq!((left, right), (4, 5));
+                assert_eq!(file, PathBuf::from("/tmp/opencode/Room.wav"));
+            }
+            _ => panic!("both slots go to one file"),
+        }
+    }
+
+    #[test]
+    fn a_preset_file_is_saved_where_chosen_and_loaded_after_confirming() {
+        let (mut panel, commands) = demo_panel();
+        panel.dialogs.ask(
+            dialogs::Kind::SaveFile,
+            dialogs::Request::new(),
+            Pick::ExportPreset(7),
+        );
+        answer(&mut panel, "/tmp/opencode/Tone.vxpreset");
+        match commands.try_recv() {
+            Ok(Cmd::ReadPreset {
+                index,
+                target: ReadTarget::File(path),
+            }) => {
+                assert_eq!(index, 7);
+                assert_eq!(path, PathBuf::from("/tmp/opencode/Tone.vxpreset"));
+            }
+            _ => panic!("the preset is read into the chosen file"),
+        }
+
+        panel.dialogs.ask(
+            dialogs::Kind::OpenFile,
+            dialogs::Request::new(),
+            Pick::ImportPreset(7),
+        );
+        answer(&mut panel, "/tmp/opencode/Tone.vxpreset");
+        let confirmation = panel.confirmation.as_ref().expect("replacing asks first");
+        assert!(confirmation.question.ends_with("with Tone?"));
+        assert!(matches!(
+            &confirmation.command,
+            Cmd::Import { library: Library::Presets, index: 7, name, .. } if name == "Tone"
+        ));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn backing_up_restoring_and_guarding_use_the_chosen_place() {
+        let (mut panel, commands) = demo_panel();
+
+        panel.dialogs.ask(
+            dialogs::Kind::SaveFile,
+            dialogs::Request::new(),
+            Pick::BackUp,
+        );
+        answer(&mut panel, "/tmp/opencode/pedal.vxbundle");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Cmd::Backup(path)) if path.as_path() == Path::new("/tmp/opencode/pedal.vxbundle")
+        ));
+
+        panel.dialogs.ask(
+            dialogs::Kind::Folder,
+            dialogs::Request::new(),
+            Pick::UseRollback,
+        );
+        answer(&mut panel, "/tmp/opencode/old.vxbundle");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Cmd::UseRollback(path)) if path.as_path() == Path::new("/tmp/opencode/old.vxbundle")
+        ));
+
+        panel.dialogs.ask(
+            dialogs::Kind::Folder,
+            dialogs::Request::new(),
+            Pick::Restore,
+        );
+        answer(&mut panel, "/tmp/opencode/old.vxbundle");
+        let confirmation = panel.confirmation.as_ref().expect("a restore asks first");
+        assert_eq!(confirmation.action, "Restore the pedal");
+        assert!(matches!(&confirmation.command, Cmd::Restore(_)));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn choosing_firmware_asks_for_a_zip_or_an_upd_then_begins() {
+        let (mut panel, commands) = demo_panel();
+        panel.firmware_choose();
+        let (kind, request, pick) = panel.dialogs.asked().unwrap();
+        assert_eq!(kind, dialogs::Kind::OpenFile);
+        assert_eq!(request.extensions(), ["zip", "upd"]);
+        assert_eq!(*pick, Pick::Firmware);
+        assert!(panel.firmware.is_none());
+
+        answer(&mut panel, "/tmp/opencode/firmware.zip");
+        assert!(panel.firmware.is_some());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Cmd::FirmwareLoad(path)) if path.as_path() == Path::new("/tmp/opencode/firmware.zip")
+        ));
+    }
+
+    #[test]
+    fn a_second_click_while_a_dialog_is_open_changes_nothing() {
+        let (mut panel, _commands) = demo_panel();
+        panel.export_slot(Library::Amps, 1, "One");
+        panel.export_slot(Library::Drives, 2, "Two");
+        let (_, _, pick) = panel.dialogs.asked().unwrap();
+        assert_eq!(
+            *pick,
+            Pick::ExportSlot {
+                library: Library::Amps,
+                index: 1
+            }
+        );
     }
 }

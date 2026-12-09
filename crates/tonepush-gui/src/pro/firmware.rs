@@ -878,13 +878,17 @@ impl Worker {
 impl Panel {
     /// Choose a firmware file and begin.
     pub(super) fn firmware_choose(&mut self) {
-        let Some(file) = rfd::FileDialog::new()
-            .set_title("Choose Sonulab's firmware: the .zip, or the .upd inside it")
-            .add_filter("StompStation PRO firmware", &["zip", "upd"])
-            .pick_file()
-        else {
-            return;
-        };
+        self.dialogs.ask(
+            dialogs::Kind::OpenFile,
+            dialogs::Request::new()
+                .title("Choose Sonulab's firmware: the .zip, or the .upd inside it")
+                .filter("StompStation PRO firmware", &["zip", "upd"]),
+            Pick::Firmware,
+        );
+    }
+
+    /// Begin an update with the firmware file the person chose.
+    pub(super) fn firmware_begin(&mut self, file: PathBuf) {
         let from = self
             .snapshot
             .as_ref()

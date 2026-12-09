@@ -458,38 +458,20 @@ impl Panel {
         }
         if let Some((index, name)) = export {
             let stem = sanitise(if name.is_empty() { "preset" } else { &name });
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name(format!("{stem}.vxpreset"))
-                .add_filter("StompStation PRO preset", &["vxpreset"])
-                .save_file()
-            {
-                let _ = self.tx.send(Cmd::ReadPreset {
-                    index,
-                    target: ReadTarget::File(path),
-                });
-            }
+            self.dialogs.ask(
+                dialogs::Kind::SaveFile,
+                dialogs::Request::new()
+                    .file_name(format!("{stem}.vxpreset"))
+                    .filter("StompStation PRO preset", &["vxpreset"]),
+                Pick::ExportPreset(index),
+            );
         }
         if let Some(index) = import {
-            if let Some(file) = rfd::FileDialog::new()
-                .add_filter("StompStation PRO preset", &["vxpreset"])
-                .pick_file()
-            {
-                let name = file
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or("Preset")
-                    .to_owned();
-                confirm = Some(Confirmation {
-                    question: format!("Replace {} with {name}?", slot_label(index)),
-                    action: "Write to the pedal",
-                    command: Cmd::Import {
-                        library: Library::Presets,
-                        index,
-                        name,
-                        file,
-                    },
-                });
-            }
+            self.dialogs.ask(
+                dialogs::Kind::OpenFile,
+                dialogs::Request::new().filter("StompStation PRO preset", &["vxpreset"]),
+                Pick::ImportPreset(index),
+            );
         }
         if let Some(command) = command {
             let _ = self.tx.send(command);
@@ -1381,30 +1363,27 @@ impl Panel {
             self.back_up_here();
         }
         if backup {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Where to put the backup")
-                .set_file_name(format!("{}.vxbundle", sanitise(&snapshot.identity.name)))
-                .save_file()
-            {
-                let _ = self.tx.send(Cmd::Backup(path));
-            }
+            self.dialogs.ask(
+                dialogs::Kind::SaveFile,
+                dialogs::Request::new()
+                    .title("Where to put the backup")
+                    .file_name(format!("{}.vxbundle", sanitise(&snapshot.identity.name))),
+                Pick::BackUp,
+            );
         }
         if restore {
-            if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                self.confirmation = Some(Confirmation {
-                    action: "Restore the pedal",
-                    question: format!(
-                        "Restore every library and safe setting from {}?",
-                        path.display()
-                    ),
-                    command: Cmd::Restore(path),
-                });
-            }
+            self.dialogs.ask(
+                dialogs::Kind::Folder,
+                dialogs::Request::new().title("Choose a backup to restore"),
+                Pick::Restore,
+            );
         }
         if existing {
-            if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                let _ = self.tx.send(Cmd::UseRollback(path));
-            }
+            self.dialogs.ask(
+                dialogs::Kind::Folder,
+                dialogs::Request::new().title("Choose a backup of this pedal"),
+                Pick::UseRollback,
+            );
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
