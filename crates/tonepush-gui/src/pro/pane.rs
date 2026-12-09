@@ -1280,12 +1280,11 @@ impl Panel {
                 shell::paint_line(ui, galley, left, inner.center().y);
             });
         if existing {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose a backup of this pedal")
-                .pick_folder()
-            {
-                let _ = self.tx.send(Cmd::UseRollback(path));
-            }
+            self.dialogs.ask(
+                dialogs::Kind::Folder,
+                dialogs::Request::new().title("Choose a backup of this pedal"),
+                Pick::UseRollback,
+            );
         }
     }
 }

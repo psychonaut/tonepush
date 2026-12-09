@@ -6,9 +6,10 @@
 
 use egui::{CornerRadius, Sense, Stroke, Ui, Vec2};
 
+use crate::dialogs;
 use crate::shell;
 use crate::theme::{self, Icon, Mood, Tier};
-use crate::{session, App, Cmd, Connection, RichText};
+use crate::{session, App, Cmd, Connection, Pick, RichText};
 
 /// The tabs of an HX pedal's page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -438,12 +439,11 @@ impl App {
                 .clicked();
         });
         if import {
-            if let Some(file) = rfd::FileDialog::new()
-                .add_filter("WAV", &["wav"])
-                .pick_file()
-            {
-                self.load_ir(file);
-            }
+            self.dialogs.ask(
+                dialogs::Kind::OpenFile,
+                dialogs::Request::new().filter("WAV", &["wav"]),
+                Pick::ImportIr,
+            );
         }
         if self.irs.is_empty() {
             theme::label(
@@ -529,13 +529,13 @@ impl App {
             self.send(Cmd::ClearIr(slot));
         }
         if let Some((slot, name)) = save {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name(format!("{}.wav", crate::sanitise(&name)))
-                .add_filter("WAV", &["wav"])
-                .save_file()
-            {
-                self.send(Cmd::SaveIr { slot, file: path });
-            }
+            self.dialogs.ask(
+                dialogs::Kind::SaveFile,
+                dialogs::Request::new()
+                    .file_name(format!("{}.wav", crate::sanitise(&name)))
+                    .filter("WAV", &["wav"]),
+                Pick::SaveIr { slot },
+            );
         }
         if let Some(started) = rename_start {
             self.renaming_ir = Some(started);

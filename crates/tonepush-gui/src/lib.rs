@@ -20,6 +20,7 @@ mod config;
 mod connect;
 pub mod crash_reports;
 mod devices;
+mod dialogs;
 mod dnd;
 mod dsp;
 mod eq;
@@ -383,6 +384,8 @@ pub struct App {
     to_device: Sender<Cmd>,
     from_device: Receiver<Evt>,
     pro: pro::Panel,
+    /// The file dialog that is open, if one is, and what its answer is for.
+    dialogs: dialogs::Dialogs<Pick>,
 
     catalog: Option<std::sync::Arc<Catalog>>,
     connection: Connection,
@@ -1188,6 +1191,32 @@ enum LibraryView {
     Cloud,
 }
 
+/// What the answer to a file dialog is for. The dialog is open while the
+/// window goes on, so the question is remembered until the person answers.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Pick {
+    /// Several library tones for the web, by hash, into a folder.
+    ExportRows(Vec<String>),
+    /// A library tone for the web, by hash, into a folder.
+    ExportForWeb(String),
+    /// A setlist, into a folder.
+    ExportSetlist(Box<library::Setlist>),
+    /// The HX Edit installer to read model data from.
+    HxInstaller,
+    /// A place to back the pedal up to.
+    BackUp,
+    /// A backup folder to restore from.
+    Restore,
+    /// A WAV to send to the first free IR slot.
+    ImportIr,
+    /// Where to save an IR slot as a WAV.
+    SaveIr { slot: i64 },
+    /// Where to save a preset as a file.
+    ExportPreset(i64),
+    /// A tone file to look at, aimed at a preset's row.
+    ImportTone(i64),
+}
+
 /// What a preset's right-click menu can do to it.
 ///
 /// One preset, never all of them: the whole-pedal operations are Back up and
@@ -1506,6 +1535,7 @@ impl App {
             to_device,
             from_device,
             pro: pro::Panel::new(ctx.clone()),
+            dialogs: dialogs::Dialogs::new(ctx.clone()),
             // Without HX Edit installed everything still works, just with
             // numbers where names would be.
             catalog: Catalog::load().ok().map(std::sync::Arc::new),
@@ -2201,6 +2231,34 @@ impl App {
     }
 }
 
+impl App {
+    /// Act on the answer to a file dialog, once the person gives it.
+    fn settle_dialogs(&mut self) {
+        let Some((pick, path)) = self.dialogs.take() else {
+            return;
+        };
+        match pick {
+            Pick::ExportRows(hashes) => self.export_rows_to(&hashes, &path),
+            Pick::ExportForWeb(hash) => self.export_for_the_web_into(&hash, &path),
+            Pick::ExportSetlist(setlist) => self.export_setlist_to(&setlist, &path),
+            Pick::HxInstaller => self.extract_resources(path),
+            Pick::BackUp => {
+                self.note("backing up the pedal".to_owned());
+                self.send(Cmd::BackUp(path));
+            }
+            Pick::Restore => self.begin_restore(path),
+            Pick::ImportIr => self.load_ir(path),
+            Pick::SaveIr { slot } => self.send(Cmd::SaveIr { slot, file: path }),
+            Pick::ExportPreset(index) => {
+                self.on_preset(index, AfterSwitch::Copy(CopyTarget::File(path)));
+            }
+            // Looking at a file switches nothing. The preview opens aimed at
+            // this row, and its Load is what goes there.
+            Pick::ImportTone(index) => self.open_tone_file_for(&path, index),
+        }
+    }
+}
+
 impl eframe::App for App {
     /// Background work that must go on while the window is hidden: eframe
     /// calls this even when it does not paint.
@@ -2209,6 +2267,7 @@ impl eframe::App for App {
         self.settle_portable_writer();
         self.hold_close_while_busy(ctx);
         self.pro.drain();
+        self.settle_dialogs();
         self.watch_usb(ctx);
         self.updates.poll(ctx);
         if let Some(problem) = self.updates.take_problem() {
@@ -2706,23 +2765,20 @@ impl App {
                     .get(index as usize)
                     .cloned()
                     .unwrap_or_else(|| "preset".to_owned());
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name(format!("{}.hxpreset", sanitise(&name)))
-                    .add_filter("HX preset", &["hxpreset"])
-                    .save_file()
-                {
-                    self.on_preset(index, AfterSwitch::Copy(CopyTarget::File(path)));
-                }
+                self.dialogs.ask(
+                    dialogs::Kind::SaveFile,
+                    dialogs::Request::new()
+                        .file_name(format!("{}.hxpreset", sanitise(&name)))
+                        .filter("HX preset", &["hxpreset"]),
+                    Pick::ExportPreset(index),
+                );
             }
             RowAction::Import => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("HX tone", &["hxpreset", "hlx"])
-                    .pick_file()
-                {
-                    // Looking at a file switches nothing. The preview opens
-                    // aimed at this row, and its Load is what goes there.
-                    self.open_tone_file_for(&path, index);
-                }
+                self.dialogs.ask(
+                    dialogs::Kind::OpenFile,
+                    dialogs::Request::new().filter("HX tone", &["hxpreset", "hlx"]),
+                    Pick::ImportTone(index),
+                );
             }
             // The bytes are already on this machine - the automatic backup
             // holds every slot - so keeping from a row does not have to select
@@ -6155,13 +6211,19 @@ impl App {
             self.note("exporting this HX tone needs HX Edit's model data first".into());
             return;
         }
-        let Some(dir) = rfd::FileDialog::new()
-            .set_title("Where to put the tone")
-            .pick_folder()
-        else {
+        self.dialogs.ask(
+            dialogs::Kind::Folder,
+            dialogs::Request::new().title("Where to put the tone"),
+            Pick::ExportForWeb(entry.hash.clone()),
+        );
+    }
+
+    /// One tone for the web, into the folder the person chose.
+    fn export_for_the_web_into(&mut self, hash: &str, dir: &std::path::Path) {
+        let Some(index) = self.lib_entries.iter().position(|entry| entry.hash == hash) else {
             return;
         };
-        if self.export_for_the_web_to(index, &dir) {
+        if self.export_for_the_web_to(index, dir) {
             let name = self.lib_entries[index].name.clone();
             self.note(format!("exported {name} to {}", dir.display()));
         }
