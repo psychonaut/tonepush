@@ -308,19 +308,13 @@ impl Panel {
                 })
                 .small()
                 .icon(Icon::Upload)
-                .enabled(writable && library.converts())
+                .enabled(writable)
                 .show(ui)
-                .on_hover_text(if library.converts() {
-                    "Into the first free slot"
-                } else {
-                    VXAMP_WHY
-                })
-                .on_disabled_hover_text(if library.converts() {
+                .on_hover_text("Into the first free slot")
+                .on_disabled_hover_text(
                     self.write_refusal()
-                        .unwrap_or_else(|| "The pedal is busy".to_owned())
-                } else {
-                    VXAMP_WHY.to_owned()
-                })
+                        .unwrap_or_else(|| "The pedal is busy".to_owned()),
+                )
                 .clicked();
                 let search = self.library_searches.entry(library).or_default();
                 theme::search_field(
@@ -454,9 +448,6 @@ impl Panel {
                 }
                 self.library_row(ui, state, row, rect, columns);
                 match row {
-                    // An empty VxAmp slot is only a place to move a model to,
-                    // since TonePush cannot import one.
-                    Row::Free(_) if !library.converts() => {}
                     Row::Free(slot) => {
                         let response = response.on_hover_text(if writable {
                             "Import a file into this slot"
@@ -552,17 +543,15 @@ impl Panel {
                 );
                 shell::paint_line(ui, number, rect.left() + 20.0, y);
                 let x = rect.left() + 20.0 + columns[0];
-                if library.converts() {
-                    theme::paint_icon(ui, Icon::Plus, Pos2::new(x + 7.0, y), 13.0, theme::faint());
-                }
+                theme::paint_icon(ui, Icon::Plus, Pos2::new(x + 7.0, y), 13.0, theme::faint());
                 let galley = shell::galley(
                     ui,
                     if library == Library::Irs {
                         "Empty · drop a WAV file here"
                     } else if library.is_parametric() {
                         "Empty · import a .pnam file here"
-                    } else if !library.converts() {
-                        "Empty"
+                    } else if library == Library::Vxamps {
+                        "Empty · import a .vxamp file here"
                     } else {
                         "Empty · import a .nam file here"
                     },
@@ -824,10 +813,7 @@ impl Panel {
                                             false
                                         }
                                     };
-                                if library.converts() {
-                                    replace =
-                                        item(ui, Icon::Upload, "Replace with a file…", writable);
-                                }
+                                replace = item(ui, Icon::Upload, "Replace with a file…", writable);
                                 if state.info.movable {
                                     up = item(
                                         ui,
@@ -895,10 +881,10 @@ impl Panel {
             }
             caption_line(ui, "From the model file");
             ui.add_space(9.0);
-            if !library.converts() {
+            if !library.reads_model() {
                 quiet(
                     ui,
-                    "TonePush does not read VxAmp models yet, so it shows nothing about this one.",
+                    "TonePush does not read inside VxAmp models, so it shows nothing about this one.",
                 );
                 return;
             }
@@ -1044,13 +1030,8 @@ impl Panel {
                     let button = theme::Button::new(export_label)
                         .small()
                         .icon(Icon::Download)
-                        .enabled(self.online && !self.busy && library.converts());
-                    let response = if library.converts() {
-                        button.show(ui)
-                    } else {
-                        button.show(ui).on_disabled_hover_text(VXAMP_WHY)
-                    };
-                    export = response.clicked();
+                        .enabled(self.online && !self.busy);
+                    export = button.show(ui).clicked();
                     if pair.is_some() {
                         let side = theme::Button::new("One side")
                             .small()
@@ -1275,7 +1256,8 @@ pub(crate) fn facts_of(bundle: &voidx_client::backup::VerifiedBundle) -> Library
 impl Panel {
     /// Files dropped on the window while a PRO is the pedal: a WAV goes to
     /// the impulse responses' first free slot (two, side by side, for a
-    /// stereo one), and a `.nam` to the NAM library open on the Pedal page.
+    /// stereo one), a `.vxamp` to the VxAmp models' first free slot, and a
+    /// `.nam` to the NAM library open on the Pedal page.
     pub(crate) fn dropped_files(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|input| {
             input
@@ -1330,13 +1312,13 @@ impl Panel {
     }
 }
 
-/// The library a dropped file goes to. A `.wav` goes to the impulse responses;
+/// The library a dropped file goes to. A `.wav` goes to the impulse responses
+/// and a `.vxamp` to the VxAmp models, from any tab;
 /// a `.nam` or `.pnam` goes to the Parametric NAM libraries when its content is
 /// Parametric NAM, and otherwise to the plain NAM libraries. The open tab picks
 /// drives over amps, and a model is only taken while an amp or drive tab (plain
-/// or Parametric) is open, as before. A `.vxamp` is never taken: TonePush does
-/// not import VxAmp models. `Err` is the status line for a file the pedal does
-/// not take or that has no tab to go to.
+/// or Parametric) is open, as before. `Err` is the status line for a file the
+/// pedal does not take or that has no tab to go to.
 fn drop_library(extension: &str, parametric: bool, tab: Tab) -> Result<Library, String> {
     let drives = match tab {
         Tab::Library(Library::Drives | Library::ParametricDrives) => Some(true),
@@ -1345,9 +1327,7 @@ fn drop_library(extension: &str, parametric: bool, tab: Tab) -> Result<Library, 
     };
     match (extension, parametric, drives) {
         ("wav", _, _) => Ok(Library::Irs),
-        ("vxamp" | "nam" | "pnam", _, _) if matches!(tab, Tab::Library(Library::Vxamps)) => {
-            Err(VXAMP_WHY.to_owned())
-        }
+        ("vxamp", _, _) => Ok(Library::Vxamps),
         ("nam" | "pnam", _, None) => Err("Open an amp or drive library on the Pedal page, then \
                                           drop the model file there"
             .to_owned()),
@@ -1355,7 +1335,7 @@ fn drop_library(extension: &str, parametric: bool, tab: Tab) -> Result<Library, 
         ("nam" | "pnam", true, Some(false)) => Ok(Library::ParametricAmps),
         ("nam" | "pnam", false, Some(true)) => Ok(Library::Drives),
         ("nam" | "pnam", false, Some(false)) => Ok(Library::Amps),
-        _ => Err("Only .wav, .nam and .pnam files can be dropped here".to_owned()),
+        _ => Err("Only .wav, .nam, .pnam and .vxamp files can be dropped here".to_owned()),
     }
 }
 
@@ -1649,26 +1629,19 @@ mod tests {
         assert_eq!(rows(&state, "zzz"), Vec::<Row>::new());
     }
 
-    /// A VxAmp model is never imported, so a dropped one goes nowhere, and a
-    /// `.wav` still goes to the impulse responses from any tab.
+    /// A dropped `.vxamp` goes to the VxAmp models and a `.wav` to the
+    /// impulse responses, from any tab; a NAM dropped on the VxAmp page has no
+    /// amp or drive library to go to.
     #[test]
-    fn a_dropped_vxamp_goes_nowhere_and_a_wav_still_goes_to_the_irs() {
+    fn a_dropped_vxamp_goes_to_the_vxamps_and_a_wav_to_the_irs() {
         let vxamps = Tab::Library(Library::Vxamps);
+        assert_eq!(drop_library("vxamp", false, vxamps), Ok(Library::Vxamps));
         assert_eq!(
-            drop_library("vxamp", false, vxamps),
-            Err(VXAMP_WHY.to_owned())
+            drop_library("vxamp", false, Tab::Backups),
+            Ok(Library::Vxamps)
         );
-        assert_eq!(
-            drop_library("nam", false, vxamps),
-            Err(VXAMP_WHY.to_owned()),
-            "a plain model dropped on the VxAmp page says why it is not taken"
-        );
-        assert_eq!(
-            drop_library("pnam", true, vxamps),
-            Err(VXAMP_WHY.to_owned()),
-            "a parametric model dropped on the VxAmp page says why it is not taken"
-        );
-        assert!(drop_library("vxamp", false, Tab::Backups).is_err());
+        assert!(drop_library("nam", false, vxamps).is_err());
+        assert!(drop_library("pnam", true, vxamps).is_err());
         assert_eq!(drop_library("wav", false, vxamps), Ok(Library::Irs));
         assert_eq!(
             drop_library("nam", false, Tab::Library(Library::Amps)),

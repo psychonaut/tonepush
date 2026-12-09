@@ -29,9 +29,9 @@ library of its own. TonePush backs them up, checks them and restores them with
 the other libraries, as exact bytes. On the command line, `parametric-amps` and
 `parametric-drives` list, export and import Parametric NAM models (`.pnam`
 files, or a `.nam` file trained as a parametric model), and rename, move and
-clear them like the other libraries; `vxamps` lists, renames, moves and clears
-VxAmp models and saves a slot's exact bytes with `export-raw`, but cannot
-import or convert them, because no VxAmp file format is known yet.
+clear them like the other libraries; `vxamps` lists, imports, exports, renames,
+moves and clears VxAmp models (`.vxamp` files, such as Sonulab's MagicMatch
+library) and saves a slot's exact bytes with `export-raw`.
 
 The window shows Parametric amps and Parametric drives pages next to the other
 libraries, on pedals that have them, and takes `.pnam` and `.nam` files dropped
@@ -41,12 +41,14 @@ or drive block is set to Parametric NAM, its pane shows the Parametric model
 picker and the controls that model defines, named and ranged as the pedal
 names them, and hides the plain NAM controls the way the pedal does.
 
-A VxAmp page lists the pedal's sixteen VxAmp slots and renames, moves and
-removes models like the other pages. It cannot import or export them: a VxAmp
-model is not a NAM file with another extension but the result of VoidX
-Control's own conversion, and TonePush neither does that conversion nor knows
-the format. Load VxAmp models with VoidX Control; the page, the backup and the
-rollback checks then see them as exact bytes.
+A VxAmp page lists the pedal's sixteen VxAmp slots and imports, exports,
+renames, moves and removes models like the other pages, and takes `.vxamp`
+files dropped on the window. A `.vxamp` file is the pedal's slot byte for byte,
+so TonePush checks its header (the used length and the `Amp model` tag) and
+moves the bytes unchanged. It does not read inside a model, which is Sonulab's
+own format, so the page shows no facts about one, and it cannot turn a NAM file
+into a VxAmp model: that conversion is done by Sonulab's software (VoidX
+Control, MagicMatch).
 
 What has been run on a pedal: a Parametric NAM drive exported byte for byte as
 the `.pnam` file it came from (2.4.4 and 2.5.3), and a Parametric amp model
@@ -54,8 +56,10 @@ the `.pnam` file it came from (2.4.4 and 2.5.3), and a Parametric amp model
 back in full and matched the file. Restoring a model into these libraries, the
 window pages (Parametric and VxAmp, including rename, move and remove on a
 VxAmp model) and the Parametric controls (their live writes and the linear
-scaling of their range) have not been checked against a pedal yet. A VxAmp
-slot loaded by VoidX Control was read back with `export-raw` only.
+scaling of their range) have not been checked against a pedal yet. VxAmp
+import and export have been checked against ten published `.vxamp` files only
+(header and round trip in tests); no `.vxamp` file has been written to a pedal
+yet, and a slot loaded by VoidX Control was read back with `export-raw` only.
 
 Firmware 2.2 stops answering over USB once the computer has used the pedal
 as a sound card (PipeWire and Windows do so on their own), unless requests

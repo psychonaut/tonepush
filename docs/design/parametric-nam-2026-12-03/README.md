@@ -58,9 +58,11 @@ parametric-nam`. `origin/main` already had two dependency commits (#125,
 - Firmware 2.3.x. It is read only in TonePush; the 2.3.6 image was compared
   statically with 2.4.4 (strings only) and looks like 2.2 plus Global EQ, a
   CAPO/SYNTH pitch engine and Dual Amp, with only the 4 base libraries.
-- VxAmp: no `.vxamp` file has been seen, only one slot written by VoidX
-  Control (read back with `export-raw`, see the VxAmp notes below). Nothing
-  is known about the file format, so there is no import or export.
+- VxAmp: import and export were added on 2026-12-09 after Sonulab published
+  ten `.vxamp` files (MagicMatch iconic tones library): each is 12288 bytes
+  with the same header as the slot below (used length 8256, `Amp model` tag,
+  zeros after), so a file is the slot byte for byte. Only the header and a
+  round trip are checked; no file has been written to a pedal yet.
 
 ## Firmware facts worth keeping
 
@@ -112,14 +114,11 @@ parametric-nam`. `origin/main` already had two dependency commits (#125,
 5. Tile name and icon for `volume` (`vxamp` has a name), a colour for `volume`, then
    Global EQ, pitch engine and Dual Amp panes. Check first how the generic
    walk renders them on a real pedal.
-6. VxAmp: get a `.vxamp` file (VoidX Control export, Sonulab MagicMatch on
-   Windows or macOS, free beta, or Sonulab Amp Studio) and compare its bytes
-   with a slot read by `export-raw`. If the file is the slot's used bytes,
-   add import and export (header check, zero padding to 12288 bytes) in the
-   CLI and the window. Until then the CLI refuses to import, and the window
-   page (list, rename, move, remove; import and export disabled) only
-   manages models. NAM files cannot simply be renamed: a NAM is about 280 KB
-   and a slot holds 12288 bytes.
+6. VxAmp: import and export are in (header check, zero padding to 12288
+   bytes). Still to do on a pedal: import one published `.vxamp` with a
+   rollback bundle, read the slot back with `export-raw`, compare it with the
+   file, and check the model plays. NAM files cannot simply be renamed: a NAM
+   is about 280 KB and a slot holds 12288 bytes.
 7. Smaller gaps left on purpose: a failed audition does not refresh the
    snapshot on the restore path; the worker round trip of the block refresh
    and the empty library line in the model popup have no test; `facts_of`

@@ -11,6 +11,7 @@ pub mod ir;
 pub mod nam;
 mod session;
 pub mod transport;
+pub mod vxamp;
 
 pub use device::{BlobList, Device, Identity, UploadStep, WriteSafety};
 pub use session::Notification;
