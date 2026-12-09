@@ -56,10 +56,10 @@ the `.pnam` file it came from (2.4.4 and 2.5.3), and a Parametric amp model
 back in full and matched the file. Restoring a model into these libraries, the
 window pages (Parametric and VxAmp, including rename, move and remove on a
 VxAmp model) and the Parametric controls (their live writes and the linear
-scaling of their range) have not been checked against a pedal yet. VxAmp
-import and export have been checked against ten published `.vxamp` files only
-(header and round trip in tests); no `.vxamp` file has been written to a pedal
-yet, and a slot loaded by VoidX Control was read back with `export-raw` only.
+scaling of their range) have not been checked against a pedal yet. Importing
+a published `.vxamp` file has been tried on a pedal and works; export and the
+ten published files' round trip are checked in tests, and a slot loaded by
+VoidX Control was read back with `export-raw` only.
 
 Firmware 2.2 stops answering over USB once the computer has used the pedal
 as a sound card (PipeWire and Windows do so on their own), unless requests
