@@ -61,8 +61,9 @@ parametric-nam`. `origin/main` already had two dependency commits (#125,
 - VxAmp: import and export were added on 2026-12-09 after Sonulab published
   ten `.vxamp` files (MagicMatch iconic tones library): each is 12288 bytes
   with the same header as the slot below (used length 8256, `Amp model` tag,
-  zeros after), so a file is the slot byte for byte. Only the header and a
-  round trip are checked; no file has been written to a pedal yet.
+  zeros after), so a file is the slot byte for byte. The header and a
+  round trip are checked in tests, and importing a published file was tried on
+  a pedal and works.
 
 ## Firmware facts worth keeping
 
@@ -115,9 +116,9 @@ parametric-nam`. `origin/main` already had two dependency commits (#125,
    Global EQ, pitch engine and Dual Amp panes. Check first how the generic
    walk renders them on a real pedal.
 6. VxAmp: import and export are in (header check, zero padding to 12288
-   bytes). Still to do on a pedal: import one published `.vxamp` with a
-   rollback bundle, read the slot back with `export-raw`, compare it with the
-   file, and check the model plays. NAM files cannot simply be renamed: a NAM
+   bytes). Importing a published `.vxamp` was tried on a pedal and
+   works. Still to do: read the slot back with `export-raw` and compare it
+   with the file. NAM files cannot simply be renamed: a NAM
    is about 280 KB and a slot holds 12288 bytes.
 7. Smaller gaps left on purpose: a failed audition does not refresh the
    snapshot on the restore path; the worker round trip of the block refresh
