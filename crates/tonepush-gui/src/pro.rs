@@ -1473,6 +1473,11 @@ impl Panel {
 
     /// The questions and previews that float over whichever page shows.
     pub(crate) fn windows(&mut self, ctx: &egui::Context) {
+        // The pedal is working and the controls wait for it: say so at the
+        // pointer, over whatever it rests on.
+        if self.busy || self.working.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::Progress);
+        }
         self.confirmation_window(ctx);
         self.preview_window(ctx);
     }
@@ -2698,8 +2703,8 @@ impl Worker {
                 let events = self.waker();
                 self.device()?
                     .write_blob(&list, index, &device_name, &blob, |step| {
-                        if let Some(line) = upload_line(step) {
-                            events.send(Evt::Progress(line));
+                        if let Some(report) = upload_working(step, 0, 1) {
+                            events.send(report);
                         }
                     })?;
                 self.refresh(false)?;
@@ -3513,8 +3518,8 @@ impl Worker {
         let events = self.waker();
         self.device()?
             .write_blob(&list, index, &device_name, &blob, |step| {
-                if let Some(line) = upload_line(step) {
-                    events.send(Evt::Progress(line));
+                if let Some(report) = upload_working(step, 0, 1) {
+                    events.send(report);
                 }
             })?;
         self.refresh(false)?;
@@ -3576,10 +3581,21 @@ impl Worker {
         let right_name = unique_slot_name(&planned, right, &format!("{name} R"));
         self.refuse_orphan(&list, left, Some(&left_name))?;
         self.refuse_orphan(&list, right, Some(&right_name))?;
-        self.device()?
-            .write_blob(&list, left, &left_name, &blobs[0], |_| {})?;
-        self.device()?
-            .write_blob(&list, right, &right_name, &blobs[1], |_| {})?;
+        let events = self.waker();
+        for (part, (slot, device_name, blob)) in [
+            (left, &left_name, &blobs[0]),
+            (right, &right_name, &blobs[1]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.device()?
+                .write_blob(&list, slot, device_name, blob, |step| {
+                    if let Some(report) = upload_working(step, part, 2) {
+                        events.send(report);
+                    }
+                })?;
+        }
         self.refresh(false)?;
         self.send(Evt::Success(format!(
             "Imported stereo IR into slots {} and {}",
@@ -3921,6 +3937,18 @@ fn upload_line(step: UploadStep) -> Option<String> {
         UploadStep::Done => Some("Upload verified".into()),
         _ => None,
     }
+}
+
+/// An upload's step as the percentage report a backup gives, when it is one
+/// worth waking the window for. `part` of `parts` places it inside a job made
+/// of several uploads, such as a stereo IR's two channels.
+fn upload_working(step: UploadStep, part: usize, parts: usize) -> Option<Evt> {
+    let what = upload_line(step)?;
+    let parts = parts.max(1) as f32;
+    Some(Evt::Working {
+        what,
+        progress: (part as f32 + upload_progress(step)) / parts,
+    })
 }
 
 fn upload_progress(step: UploadStep) -> f32 {
@@ -5586,6 +5614,45 @@ root\\app\\ir\\on_off:{\"value\":\"OFF\"}\r\n";
         worker.take_back_history();
         assert_eq!(worker.history.len(), 1, "the preset's history is back");
         assert!(worker.audition.is_none());
+    }
+
+    /// An import reports a percentage like a backup does, and a job of two
+    /// uploads fills one bar across both.
+    #[test]
+    fn an_upload_reports_a_percentage_across_its_parts() {
+        let share = |step, part, parts| match upload_working(step, part, parts) {
+            Some(Evt::Working { progress, .. }) => progress,
+            _ => panic!("a step worth showing reports progress"),
+        };
+        assert!(share(UploadStep::Name, 0, 1) < 0.1);
+        assert_eq!(share(UploadStep::Done, 0, 1), 1.0);
+        assert_eq!(share(UploadStep::Done, 0, 2), 0.5);
+        assert_eq!(share(UploadStep::Done, 1, 2), 1.0);
+        // Chunks between the first, every 64th and the last stay quiet.
+        assert!(upload_working(
+            UploadStep::Data {
+                chunk: 2,
+                chunks: 200
+            },
+            0,
+            1
+        )
+        .is_none());
+    }
+
+    /// While the pedal works, the pointer says so.
+    #[test]
+    fn the_pointer_shows_progress_while_the_pedal_works() {
+        let (_scratch, mut app, _commands, events) = editor();
+        let ctx = egui::Context::default();
+        let cursor = |app: &mut crate::App, ctx: &egui::Context| {
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |_| app.pro.windows(ctx));
+            frame.textures_delta.clear();
+            frame.platform_output.cursor_icon
+        };
+        assert_ne!(cursor(&mut app, &ctx), egui::CursorIcon::Progress);
+        hear(&mut app, &events, vec![Evt::Busy(true)]);
+        assert_eq!(cursor(&mut app, &ctx), egui::CursorIcon::Progress);
     }
 
     /// A backup's progress is reported from inside the transfer, and each
